@@ -64,14 +64,21 @@ An end-to-end quantitative portfolio allocation system that learns continuous, l
 │   ├── selection_mode_compare.py  # Offline argmax/smoothed/bootstrap_robust checkpoint selection comparison
 │   ├── run_dsr_original.py  # DSR-reward (Moody & Saffell) PPO comparison on the original window
 │   ├── run_window.py        # Full pipeline runner for new evaluation windows (yfinance)
+│   ├── run_crisis_exposure.py  # A/B/C crisis-exposure experiment runner (staged CLI)
 │   ├── partc_train.py       # Risk-aware observation augmentation ablation (drawdown state)
-│   └── extended_eval.py     # 372-day extended window evaluation
+│   ├── extended_eval.py     # 372-day extended window evaluation
+│   ├── hmm_state_experiment.py  # Research: 2/3/4-state HMM × hard/soft on COVID with AIC/BIC
+│   ├── hmm_state_phases.py      # Research: map HMM states to market phases over time
+│   ├── latent_shift.py          # Research: latent distribution-shift diagnostics (all windows)
+│   ├── ppo_latent_failure.py    # Research: PPO vs HMM exposure under latent shift (COVID)
+│   └── walk_forward.py          # Research: walk-forward validation (encoder re-fit per fold)
 ├── tests/
 │   ├── test_data_pipeline.py    # Unit tests for data alignment, feature sanity, and splits
 │   ├── test_encoder.py          # Unit tests for LSTM shapes, temporal lookback windows, and state scaling
 │   ├── test_env.py              # Unit tests for PortfolioEnv step/reset, turnover costs, and cash vertex
 │   ├── test_rl_agent.py         # Unit tests for validation rollouts, degeneracy checks, and checkpoint picking
-│   └── test_statistical_tests.py # Unit tests for bootstrap CIs and Probabilistic Sharpe Ratio
+│   ├── test_statistical_tests.py # Unit tests for bootstrap CIs and Probabilistic Sharpe Ratio
+│   └── test_crisis_exposure.py   # Chronology/leakage + configuration tests for the A/B/C experiment
 ├── project_spec.md          # Original project build specification
 ├── requirements.txt         # Pinned Python package dependencies
 └── README.md                # Project documentation and reproduction guide
@@ -184,6 +191,72 @@ python src/run_window.py --window covid --resume
 ```
 *Each window runs the full pipeline end-to-end: data pull → feature engineering → LSTM encoder training → baselines (B&H, HMM 2-state, 2-state lagged, 2-state soft posterior, 3-state) → 8-seed PPO → ensemble evaluation. Results are saved under `data/processed/windows/<window_name>/`.*
 
+### 9. Research Extension: Regime Complexity, Latent Shift & Walk-Forward Robustness
+```bash
+# Phase 1: 2/3/4-state HMM × hard/soft on COVID, with train-only AIC/BIC model selection:
+python src/hmm_state_experiment.py --window covid
+
+# Phase 2: map HMM states to market phases over time (state-sequence figure):
+python src/hmm_state_phases.py --window covid
+
+# Phase 3: latent distribution-shift diagnostics (Mahalanobis + kNN-OOD vs train, per window):
+python src/latent_shift.py
+
+# Phase 4: PPO vs HMM exposure under latent shift on COVID test (preserved checkpoints):
+python src/ppo_latent_failure.py
+
+# Phase 5: walk-forward validation (encoder re-fit per fold, 3 expanding folds):
+python src/walk_forward.py --total-timesteps 20000 --seeds 13,17,37
+```
+*Outputs: `data/processed/covid_hmm_state_experiment.json`, `data/processed/covid_hmm_phases.json`, `data/processed/latent_shift_results.json`, `data/processed/covid_ppo_latent_failure.json`, `data/processed/walk_forward/walk_forward_summary.json`, plus figures under `reports/figures/` (see report §7.6).*
+
+### 10. Crisis-Exposure A/B/C Experiment
+
+Distinguishes the effect of **more historical data** from the effect of **explicit 2008-crisis exposure** on the latent encoder. All three variants use the identical held-out COVID test window and identical architecture, hyperparameters, seeds, and evaluation procedure. Only the encoder training span differs.
+
+**Data availability:** `data/raw/yfinance_extended_2005_2025.csv` provides all 8 tickers with zero missing rows from **2005-01-03 → 2025-06-27** (5154 trading days each). After the 20-day feature warm-up the earliest usable feature date is **2005-02-01**.
+
+**Variants** (all share train_end 2021-03-03, validation 2021-03-04 → 2021-10-28, test 2021-10-29 → 2022-06-29):
+
+| Label | Variant | Encoder span | Train rows | Val rows | Test rows | Content |
+|:---:|:---|:---|:---:|:---:|:---:|:---|
+| A | `short_history` | 2018-01-31 → 2022-06-29 | 777 | 167 | 167 | Existing short-history encoder (COVID window baseline) |
+| B | `long_normal` | 2009-03-10 → 2022-06-29 | 3017 | 167 | 167 | 12y history, **excludes** the 2008 crisis |
+| C | `long_crisis` | 2005-02-01 → 2022-06-29 | 4049 | 167 | 167 | 17y history, **includes** the 2008 crisis |
+
+**Leakage rules (enforced by `tests/test_crisis_exposure.py`):** the test window (≥ 2021-10-29) never enters encoder training, feature scaling (standardizer fit on train only), HMM fitting (train only), PPO training, checkpoint selection, or hyperparameter selection. All splits are gapless and chronological.
+
+**Fixed configuration (identical to the existing COVID window):** 8 PPO seeds `[7, 13, 17, 23, 29, 37, 41, 53]`; turnover penalty λ = 0.05; encoder lookback 20 / hidden 48 / latent 24 / prediction-hidden 48 / lr 1e-3 / 80 epochs / batch 64 / seed 7; PPO lr 3e-4 / n_steps 512 / batch 64 / 20k timesteps / eval every 2k / γ 0.99 / GAE 0.95 / ent 0.01 / seed 17; 5 bps transaction costs; argmax checkpoint selection.
+
+**Staged runner (each stage is resumable; nothing is overwritten):**
+```bash
+# 1. Build extended features + the three variant splits (cheap, already done)
+python src/run_crisis_exposure.py prepare
+
+# 2. Train the LSTM encoder for one or all variants (resumable)
+python src/run_crisis_exposure.py encoder --variant long_crisis --device cuda
+
+# 3. 8-seed PPO training (resumable per seed; the expensive step)
+python src/run_crisis_exposure.py ppo --variant all --device cuda --resume
+python src/run_crisis_exposure.py ppo --variant long_normal --device cuda --resume
+
+# 4. COVID test-window evaluation (per-seed + HMM/B&H baselines + ensemble)
+python src/run_crisis_exposure.py eval --variant all
+
+# 5. Latent Mahalanobis/kNN shift diagnostics
+python src/run_crisis_exposure.py latent --variant all
+
+# 6. Volatility-vs-equity-exposure analysis
+python src/run_crisis_exposure.py exposure --variant all
+
+# 7. Cross-variant statistics + figures (bootstrap CIs)
+python src/run_crisis_exposure.py report
+```
+
+**Outputs:** per-variant artifacts under `data/processed/windows/short_history/`, `data/processed/windows/long_normal/`, `data/processed/windows/long_crisis/`; cross-variant summary at `data/processed/windows/crisis_exposure/run_abc_summary.json`; figures under `reports/figures/crisis_exposure/run_abc_*.png`. Existing windows (`covid/`, `crisis_exposure/B_covid/`, `B_norm/`, `C_covid/`, `C_norm/`) are left untouched.
+
+**Expected workload (CPU):** encoder ~1–3 min per variant; PPO ~22–38 s per seed → ~3–5 min per variant, ~10–20 min total for all 24 runs. Run the PPO stage on a Colab GPU (`--device cuda`) to cut this to minutes. No results are reported here — the experiment is infrastructure-complete and awaiting the training runs.
+
 ---
 
 ## Key Results
@@ -218,7 +291,9 @@ For full research discussions, multi-period evaluations, and bootstrap distribut
 - **RL Seed Variance:** Outcomes vary widely by initialization seed (Sharpe 0.79–2.32 on the original window; std 0.41–0.53 across all three windows); single runs must not be presented as general algorithm benchmarks.
 - **Limited Universe & Macro Regimes:** Covers 8 equity tickers across three windows (2013–2018 original, 2018–2022 COVID, 2021–2025 rate-hike). All three are equity-only US large-cap periods; other asset classes and multi-decade histories are unmeasured.
 - **Execution Simplifications:** Flat 5 bps transaction costs do not model variable bid-ask spreads, slippage, or short borrow fees.
-- **No Claim of Universal RL Superiority:** The empirical evidence does not support claiming that RL decisively outperforms classical regime-switching or Buy-and-Hold strategies. This holds across all three windows, the alternative checkpoint-selection strategies, and the DSR reward.
+- **No Claim of Universal RL Superiority:** The empirical evidence does not support claiming that RL decisively outperforms classical regime-switching or Buy-and-Hold strategies. This holds across all three windows, the alternative checkpoint-selection strategies, the DSR reward, and the walk-forward experiment (report §7.6.5), where the HMM 3-state soft policy had the best cumulative return in every fold and RL never beat the HMM.
+- **RL Never De-Risks Under Latent Shift:** On the COVID test, PPO holds ≈0.92 equity exposure even on the highest latent-shift, highest-volatility days, whereas the HMM actively reduces exposure into the tail (report §7.6.4).
+- **Walk-Forward Confined to 2018–2022:** The walk-forward folds re-fit encoder/HMM/PPO on train-only data but live within the COVID dataset's span; a fully continuous 2013–2025 walk-forward awaits a merged Kaggle+yfinance series.
 
 ---
 

@@ -729,7 +729,7 @@ def parse_args() -> argparse.Namespace:
         default=Path("reports/figures"),
     )
     parser.add_argument(
-        "--hmm-states", type=int, default=2, choices=[2, 3],
+        "--hmm-states", type=int, default=2, choices=[2, 3, 4],
     )
     parser.add_argument(
         "--hmm-seed", type=int, default=42,

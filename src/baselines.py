@@ -60,6 +60,7 @@ TRADING_DAYS_PER_YEAR = 252
 _EQUITY_FRACTIONS: dict[int, list[float]] = {
     2: [1.00, 0.10],
     3: [1.00, 0.50, 0.10],
+    4: [1.00, 0.60, 0.30, 0.10],
 }
 
 
@@ -430,7 +431,7 @@ def fit_hmm(
         Exclusive upper bound of the train split (positional index).
         Must match :attr:`env.EnvironmentData.train_end`.
     n_states:
-        Number of HMM latent states (2 or 3).
+        Number of HMM latent states (2, 3, or 4).
     random_state:
         Seed for reproducible HMM initialisation.
 
@@ -441,11 +442,11 @@ def fit_hmm(
     Raises
     ------
     ValueError
-        If *n_states* is not in ``{2, 3}`` or if the aggregate features contain
-        non-finite values on the train split.
+        If *n_states* is not in ``{2, 3, 4}`` or if the aggregate features
+        contain non-finite values on the train split.
     """
     if n_states not in _EQUITY_FRACTIONS:
-        raise ValueError(f"n_states must be 2 or 3; got {n_states}.")
+        raise ValueError(f"n_states must be 2, 3, or 4; got {n_states}.")
 
     agg_all = _aggregate_features(features, tickers)
     agg_train = agg_all[:train_end]  # train rows only — no leakage
@@ -804,7 +805,7 @@ def parse_args() -> argparse.Namespace:
         "--hmm-states",
         type=int,
         default=3,
-        choices=[2, 3],
+        choices=[2, 3, 4],
         help="Number of Gaussian HMM hidden states (default: 3).",
     )
     parser.add_argument(

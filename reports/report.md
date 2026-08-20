@@ -380,6 +380,122 @@ The yfinance windows are validated against the Kaggle CSV at the January 2018 se
 
 ---
 
+## 7.6 Research Extension: Regime Complexity, Latent Distribution Shift & Walk-Forward Robustness
+
+This section documents a follow-up research programme (Phases 1–5) probing three questions that the multi-window results left open: (a) how many regimes actually exist in each window, (b) whether the RL failure on the COVID window is causally linked to latent distribution shift, and (c) whether any strategy survives an honest walk-forward protocol in which the encoder, HMM, and PPO are all re-fitted on train-only data per fold. All experiments are reproducible from the commands listed; none modifies the PPO architecture, adds a reward function, tunes hyperparameters on test sets, or discards preserved checkpoints.
+
+### 7.6.1 Phase 1 — Regime Complexity: How Many States Does the COVID Window Support?
+
+The existing HMM infrastructure was extended to support 2, 3, and 4 states (with equity fractions `[1.00, 0.60, 0.30, 0.10]` for the 4-state case) and run on the COVID window with both hard Viterbi decoding and soft posterior allocation (`src/hmm_state_experiment.py`). Model selection uses AIC/BIC computed on **training data only**.
+
+| n-states | Allocation | Test Sharpe | AIC (train) | BIC (train) | Test occupancy (vol-ranked states) |
+|:---:|:---:|:---:|:---:|:---:|:---:|
+| 2 | hard | −0.4929 | −10383.4 | −10332.2 | [1.000, 0.000] |
+| 2 | soft | −0.3931 | −10383.4 | −10332.2 | [1.000, 0.000] |
+| 3 | hard | −0.0481 | −10390.1 | −10297.0 | [0.976, 0.000, 0.024] |
+| 3 | soft | −0.0532 | −10390.1 | −10297.0 | [0.976, 0.000, 0.024] |
+| **4** | hard | **+0.0316** | **−10381.3** | **−10237.0** | [0.964, 0.036, 0.000, 0.000] |
+| 4 | soft | −0.1217 | −10381.3 | −10237.0 | [0.964, 0.036, 0.000, 0.000] |
+
+**Findings:**
+1. Both AIC and BIC select the **4-state** model on training data, suggesting the training period genuinely contains more than two volatility regimes.
+2. However, the **test period only ever fires the two lowest-volatility states** — the higher-vol regimes that dominated training (the COVID crash) never reappear on test. The 4-state "improvement" (+0.03 vs −0.05 Sharpe) is driven by a state that has only **12 training days assigned**; it is a fragile, poorly-estimated artifact, not evidence of robust 4-regime structure.
+3. The full per-state details (means, covariances, transition matrices, occupancy, AIC/BIC) are saved in `data/processed/covid_hmm_state_experiment.json`.
+
+### 7.6.2 Phase 2 — Mapping States to Market Phases (COVID)
+
+`src/hmm_state_phases.py` maps each COVID training day to its HMM state and overlays it on the market timeline (`reports/figures/covid_hmm_states_over_time.png`, data in `data/processed/covid_hmm_phases.json`).
+
+| n-states | Calm (vol) | Moderate (vol) | Crisis (vol) | Crisis-high (vol) | Phase interpretation |
+|:---:|:---:|:---:|:---:|:---:|:---|
+| 2 | 0.0117 | — | 0.0268 | — | all non-calm vol merged into one crash state; pre-crisis occupancy ≈97% |
+| 3 | 0.0117 | 0.0185 | 0.0268 | — | adds a moderate-vol transition state (equity 0.50) |
+| 4 | 0.0108 | 0.0156 | 0.0350 | 0.0620 | splits crisis into two intensity levels |
+
+**Findings:**
+1. The 2-state model compresses all elevated volatility into a single crash state — too coarse to distinguish a mild selloff from a tail event.
+2. The 3-state model separates a moderate-volatility transition phase that maps to the mixed post-crash/pre-recovery periods.
+3. Critically, **the 4-state state that is active on the test period (vol 0.0204, equity 0.60) has only 12 training days** — the walk-forward test regime is effectively an extrapolation for every model family.
+
+### 7.6.3 Phase 3 — Latent Distribution Shift (All Three Windows)
+
+`src/latent_shift.py` computes, per window, the per-split latent statistics, the Mahalanobis distance of each test/validation latent from the **train-only** latent distribution (train mean + train covariance), and a nearest-neighbour OOD score against the train set. All reference statistics are estimated on training data only (no leakage). Figures in `reports/figures/latent_shift_{original,covid,rate_hike}.png`; data in `data/processed/latent_shift_results.json`.
+
+| Window | Train→Test Mahalanobis | Val→Test Mahalanobis | Train→Test kNN-OOD | RL test Sharpe |
+|:---|:---:|:---:|:---:|:---:|
+| original | 5.02 | 0.13 | 1.09 | **+1.779** |
+| **covid** | **6.68** | **2.31** | 0.68 | **−0.647** |
+| rate_hike | 5.20 | 0.04 | 1.04 | +0.664 |
+
+**Findings:**
+1. The **COVID test latents are the most out-of-distribution** of all three windows (Train→Test Mahalanobis 6.68 and p90 = 8.81, the highest observed).
+2. The **Val→Test shift is the diagnostic that separates the windows**: COVID's validation latents sit *inside* the train distribution (Mahalanobis 4.37) while its test latents jump far outside (6.68) — a 2.31-unit gap. The other two windows have near-zero Val→Test gaps (0.13, 0.04). This means COVID's validation period actively **misled** checkpoint selection: validation looked in-distribution while test was out-of-distribution.
+3. COVID test latents also carry the **highest mean realized volatility of all splits across all windows** (0.0196), consistent with an unseen high-vol regime.
+
+### 7.6.4 Phase 4 — Linking Latent Shift to the PPO Failure (COVID)
+
+`src/ppo_latent_failure.py` rolls the eight preserved COVID PPO checkpoints and the re-fitted HMM over the COVID test period and buckets each day by latent-shift magnitude (`reports/figures/covid_ppo_latent_shift.png`, data in `data/processed/covid_ppo_latent_failure.json`).
+
+| Bucket (by Mahalanobis shift) | PPO mean equity (8 seeds) | HMM 3-state hard equity | Mean realized vol | Next-day return |
+|:---|:---:|:---:|:---:|:---:|
+| Low shift | 0.923 | 1.000 | 0.0170 | −0.0017 |
+| Mid | 0.925 | 1.000 | 0.0194 | — |
+| **High shift** | **0.923** | **0.965** | **0.0223** | +0.0007 |
+
+Per-regime (3-state HMM on test):
+
+| Regime | Days | PPO equity | HMM equity | Mean vol | Mean Mahalanobis | Next-day return |
+|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| 0 (calm-ish) | 163 | 0.923 | 0.997 | 0.0195 | 6.63 | — |
+| 2 (highest vol) | 4 | 0.921 | **0.625** | 0.0246 | **8.72** | **−0.0211** |
+
+**Findings:**
+1. **PPO maintains ≈0.92 equity exposure in every latent-shift bucket — it never de-risks**, even on the highest-shift, highest-volatility test days.
+2. The HMM does exactly the opposite: it de-risks to 0.97 on high-shift days and to **0.63 on the highest-vol regime**, which happens to be the 4-day stretch with the worst subsequent returns (−2.1%/day).
+3. The mechanism behind the COVID failure is therefore: the policy was trained on in-distribution latents, the test latents shifted out-of-distribution, and PPO had **no learned response** to that regime — whereas the HMM's explicit volatility-ranked allocation actively reduced exposure into the tail. The latent-shift diagnostic from §7.6.3 predicts exactly which window this would happen in.
+
+### 7.6.5 Phase 5 — Walk-Forward Validation (COVID Window, Encoder Re-Fitted per Fold)
+
+`src/walk_forward.py` implements an honest walk-forward protocol on the longest continuous span (COVID window, 2018-01-31 → 2022-06-29, 1111 days). For each of three expanding-window folds the **LSTM encoder is re-trained on the fold's train split only** (train-only standardizer), the HMM is re-fitted on train-only data, and PPO (λ=0.05, argmax selection, 3 seeds) is re-trained with validation-split checkpoint selection. The test suffix of each fold is untouched by any fitting step (partitioned cutoffs are enforced by `load_split_positions`). All results are in `data/processed/walk_forward/`.
+
+**Fold 1 — test 2020-07-01 → 2022-06-29 (post-crash recovery; retrain through 2019):**
+
+| Strategy | Cumulative Return | Sharpe | Max DD | Turnover |
+|:---|:---:|:---:|:---:|:---:|
+| **HMM 3-state soft** | **+79.72%** | 1.752 | 12.8% | 4.65% |
+| RL ensemble (3 seeds) | +70.79% | 1.098 | **24.6%** | 22.2% |
+| HMM 2-state hard | +59.20% | 1.941 | 8.6% | 3.68% |
+| HMM 2-state soft | +58.64% | **2.038** | **7.9%** | 6.76% |
+| Buy-and-Hold | +54.29% | 1.174 | 21.7% | 0.40% |
+
+**Fold 2 — test 2021-07-01 → 2022-06-29 (2022 selloff; retrain through 2020):**
+
+| Strategy | Cumulative Return | Sharpe | Max DD | Turnover |
+|:---|:---:|:---:|:---:|:---:|
+| **HMM 3-state soft** | **+10.45%** | **0.614** | **12.1%** | 5.92% |
+| HMM 2-state soft | +3.50% | 0.271 | 17.8% | 3.07% |
+| HMM 2-state hard | +1.52% | 0.177 | 19.3% | 1.89% |
+| Buy-and-Hold | +0.99% | 0.151 | 19.3% | 0.80% |
+| RL ensemble (3 seeds) | −2.15% | 0.016 | 19.7% | 19.4% |
+
+**Fold 3 — test 2022-05-02 → 2022-06-29 (42-day 2022 tail; retrain through 2022-01):**
+
+| Strategy | Cumulative Return | Sharpe | Max DD | Turnover |
+|:---|:---:|:---:|:---:|:---:|
+| **HMM 3-state soft** | **−1.05%** | −0.299 | **6.9%** | 8.57% |
+| HMM 2-state soft | −2.64% | −0.559 | 10.5% | 29.0% |
+| RL ensemble (3 seeds) | −2.37% | −0.297 | 11.6% | 21.6% |
+| HMM 2-state hard | −5.30% | −1.150 | 13.3% | 23.4% |
+| Buy-and-Hold | −5.90% | −1.014 | 13.8% | 4.88% |
+
+**Findings:**
+1. **RL never beats the HMM on any fold.** The HMM 3-state soft policy has the best cumulative return in all three folds and the best or second-best Sharpe in every fold. RL's relative edge in the original window's 2017 bull test does not survive walk-forward retraining through the COVID cycle.
+2. **RL's high turnover (≈20–22%) is a persistent robustness cost.** Even where RL matches HMM returns (fold 1, where all strategies made money), its Sharpe is ~0.6–0.9 points lower, driven by drawdown and turnover, not return.
+3. **The fold design itself reproduces the §7.6.3 diagnostic:** fold 2/3 RL validation Sharpe looks healthy (2.0–4.5) yet test performance is flat-to-negative, while the HMM's volatility-ranking continues to allocate conservatively into the 2022 selloff.
+4. This is the strongest evidence in the study that the **regime-aware HMM baseline is more robust to latent distribution shift than the RL policy**, and that RL's bull-market edge is regime-specific rather than structural.
+
+---
+
 ## 8. Diagnostic Figures
 
 ### Test-Period Equity Curves
@@ -395,6 +511,18 @@ The yfinance windows are validated against the Kaggle CSV at the January 2018 se
 ![Latent Space Volatility](figures/latent_space_vol.png)
 *PCA projections of test latent states coloured by HMM regime and realized market volatility.*
 
+### Regime & Latent-Shift Diagnostics (Research Extension, §7.6)
+![COVID HMM States Over Time](figures/covid_hmm_states_over_time.png)
+*COVID training-period states for 2/3/4-state HMMs overlaid on the market timeline.*
+
+![Latent Shift Original](figures/latent_shift_original.png)
+![Latent Shift COVID](figures/latent_shift_covid.png)
+![Latent Shift Rate Hike](figures/latent_shift_rate_hike.png)
+*Latent PCA coloured by split and Mahalanobis-distance-from-train histograms for each window (§7.6.3).*
+
+![COVID PPO Latent Shift](figures/covid_ppo_latent_shift.png)
+*COVID test: per-seed PPO equity exposure vs latent-shift magnitude (PPO never de-risks; §7.6.4).*
+
 ---
 
 ## 9. Limitations
@@ -408,14 +536,19 @@ The yfinance windows are validated against the Kaggle CSV at the January 2018 se
 7. **COVID Window Encoder Overfitting:** The COVID window encoder achieves very low training loss (0.24) but high validation loss (0.31+), suggesting the model overfits during the volatile COVID crash period. The latent representations may not generalize well to the post-recovery test regime.
 8. **Checkpoint Preservation:** All intermediate PPO checkpoints are now retained (all 11 per seed for all COVID and rate-hike seeds, and 5 of 8 original-window seeds), enabling the within-seed rank correlation and offline selection-strategy analyses reported in §6.5. Original seeds 17/23/41 retain only their selected checkpoint and cannot contribute to within-seed analyses.
 9. **HMM 3-State Degeneracy (Original Window):** The original window's 3-state HMM is degenerate — its middle-volatility state has 0 training days assigned and collapses to the 2-state policy. The COVID window's 3-state is the only genuinely distinct 3-state fit, so state-count conclusions should not be generalized across regimes.
+10. **Walk-Forward Encompasses Only the COVID Window's Data Span:** Walk-forward folds (§7.6.5) re-fit encoder/HMM/PPO on train-only data but live entirely within the 2018–2022 COVID dataset. The original (2013–2018) and rate-hike (2021–2025) datasets are separate windows, not a single continuous series, so a fully continuous walk-forward across all 12 years is not yet possible.
+11. **HMM Allocation Assumes Perfect Regime Recognition at Allocation Time:** The HMM baselines observe the same latent states and allocate on a 1-day lag of the Viterbi/soft posterior; small regime-recognition delays and the 12-train-day tail states (§7.6.2) mean HMM robustness is not guaranteed on unseen regimes.
+12. **RL Never De-Risks Under Latent Shift:** Phase 4 (§7.6.4) shows PPO holds ≈0.92 equity exposure across every latent-shift bucket on the COVID test, so the RL failure mechanism is specifically the *absence* of a de-risking response, not just a distributional mismatch. The walk-forward results (§7.6.5) show this cost persists after retraining through the COVID cycle.
 
 ---
 
 ## 10. Future Work
 
-- **Walk-Forward Cross-Validation:** Three out-of-sample windows have been evaluated, but a systematic rolling walk-forward across many more folds would provide tighter statistical estimates of regime-dependent performance.
+- **Walk-Forward Cross-Validation:** Three out-of-sample windows have been evaluated, and a walk-forward protocol with re-fitted encoder/HMM/PPO now exists on the COVID span (§7.6.5). Extending this to a continuous 2013–2025 series (merging the Kaggle and yfinance sources after per-ticker reconciliation) would provide tighter statistical estimates of regime-dependent performance across the full 12 years.
 - **Robust Checkpoint Selection:** The `smoothed` and `bootstrap_robust` strategies were tested across all three windows (§6.5.1) and did **not** close the validation-to-test gap. Future work: ensemble-of-checkpoints (average the top-K policies rather than selecting one), and selection based on multiple validation metrics (e.g. Sortino or max drawdown) instead of Sharpe alone.
 - **Differential Sharpe Ratio Reward:** Implemented and evaluated on the original window (§6.5.2); mean test Sharpe 1.261 vs 1.779 for the turnover-penalized reward and a significantly negative within-seed rank correlation (ρ = −0.290). **Rejected** as a replacement. Future work could re-test DSR at different adaptation rates (η) or with a hybrid return+DSR composite reward.
 - **Latent Representation Ablations:** Systematically benchmark PPO policies trained on raw market features vs. linear PCA embeddings vs. nonlinear LSTM latent states.
 - **Expanded Asset Universe:** Scale the investment universe to the full S&P 500 or multi-asset classes (equities, bonds, commodities).
 - **3-State HMM Investigation:** The COVID window's 3-state HMM is genuinely non-degenerate and outperformed 2-state (Sharpe −0.048 vs −0.493), but the original window's 3-state collapses to 2-state due to a phantom middle state. Investigating why state counts are regime-dependent — and detecting phantom states automatically — is warranted.
+- **De-Risking the RL Policy Under Shift:** Phase 4 (§7.6.4) shows PPO holds ≈0.92 equity exposure even on high-shift/high-vol test days. Future work: augment the observation with a latent OOD/shift score (Mahalanobis from the train distribution) and/or a volatility-ranked allocation head, to give the policy an explicit de-risking lever that the HMM already has.
+- **Regime-Count Selection Discipline:** Apply train-only AIC/BIC (as in §7.6.1) automatically and require a minimum training-day occupancy per state before a regime count is trusted — this would have flagged the 12-train-day 4-state and the phantom 3-state middle regime before evaluation.

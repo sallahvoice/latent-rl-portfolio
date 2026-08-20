@@ -10,13 +10,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import random
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol
-
-os.environ["CUDA_VISIBLE_DEVICES"] = ""  # Force CPU; prevents GPU architecture mismatches
 
 import numpy as np
 import pandas as pd
@@ -410,8 +407,15 @@ def train_policy(
     turnover_penalty_lambda: float = 0.0,
     selection_mode: str = "argmax",
     reward_mode: str = "return",
+    device: str = "cpu",
 ) -> dict[str, Any]:
-    """Train PPO, promote its best validation checkpoint, and audit that policy."""
+    """Train PPO, promote its best validation checkpoint, and audit that policy.
+
+    ``device`` selects the PyTorch device for the policy network and inference
+    (``"cpu"`` or ``"cuda"``).  The default ``"cpu"`` reproduces the original
+    behaviour exactly; pass ``device="cuda"`` for GPU training on Colab.  The
+    environment and hyperparameters are unchanged regardless of device.
+    """
     if config.total_timesteps < config.evaluation_frequency:
         raise ValueError("total_timesteps must be at least evaluation_frequency for a non-empty training log.")
     if config.n_steps < config.batch_size or config.n_steps % config.batch_size:
@@ -454,7 +458,7 @@ def train_policy(
         ent_coef=config.entropy_coefficient,
         seed=config.seed,
         verbose=0,
-        device="cpu",
+        device=device,
     )
     model.learn(total_timesteps=config.total_timesteps, callback=callback, progress_bar=False)
     if not callback.records or callback.records[-1]["timesteps"] != model.num_timesteps:
@@ -476,7 +480,7 @@ def train_policy(
     training_log.to_csv(log_path, index=False)
     plot_training_metrics(training_log, figures_directory)
 
-    selected_model = PPO.load(str(selected_checkpoint_path), device="cpu")
+    selected_model = PPO.load(str(selected_checkpoint_path), device=device)
     model_path = output_directory / "ppo_frozen_latent_policy"
     selected_model.save(str(model_path))
     selection_reason = (
@@ -542,6 +546,10 @@ def parse_args() -> argparse.Namespace:
         "--reward-mode", choices=["return", "dsr"], default="return",
         help="Policy-gradient reward: 'return' (net_return - λ*turnover) or 'dsr' (Moody & Saffell differential Sharpe).",
     )
+    parser.add_argument(
+        "--device", default="cpu", choices=["cpu", "cuda"],
+        help="PyTorch device for PPO training (default: cpu; use 'cuda' on Colab GPU).",
+    )
     return parser.parse_args()
 
 
@@ -556,6 +564,7 @@ def main() -> None:
         args.features, args.latents, args.cutoffs, args.output_dir, args.figures_dir,
         config, turnover_penalty_lambda=args.turnover_penalty,
         selection_mode=args.selection_mode, reward_mode=args.reward_mode,
+        device=args.device,
     )
     diagnostics = result["diagnostics"]
     print(

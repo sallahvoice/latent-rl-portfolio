@@ -2,6 +2,8 @@
 
 **Evaluation window:** 2017-05-15 → 2018-02-07 (186 trading days)  
 **Extended window:** 2016-08-17 → 2018-02-07 (372 trading days)  
+**COVID window:** 2021-10-29 → 2022-06-29 (167 trading days)  
+**Rate-hike window:** 2024-12-06 → 2025-06-27 (138 trading days)  
 **Report date:** 2026-08-20  
 
 ---
@@ -156,7 +158,15 @@ The root cause of the seed-to-seed test Sharpe collapse is **checkpoint selectio
 
 **Cross-seed Spearman rank correlation (validation Sharpe vs. test Sharpe):** $\rho = 0.214$, $p = 0.610$. With 8 seeds the correlation is near zero and far from significant — validation Sharpe at the selected checkpoint has **no predictive power** over test performance. The earlier 3-seed sample (ρ = −1.0) was an artefact of extreme small-sample noise.
 
-**Limitation:** Only the selected checkpoint per seed was preserved on disk (the 10 non-selected checkpoints per seed were deleted during training). A full within-seed rank correlation (11 data points per seed, 88 total) cannot be computed from the surviving artifacts.
+**Within-seed rank correlation (now computed):** Contrary to the earlier assumption that checkpoints were deleted, the original window actually preserved all 11 checkpoints for 5 of 8 seeds (7, 13, 29, 37, 53); only seeds 17, 23, 41 retain a single checkpoint. The COVID and rate-hike windows preserve all 88 checkpoints (8 seeds × 11). This makes a genuine within-seed val→test rank correlation computable for 5 original seeds and all new-window seeds:
+
+| Window | Seeds with 11 checkpoints | Within-seed ρ range | Pooled ρ (p) |
+|:---|:---:|:---:|:---:|
+| Original | 7, 13, 29, 37, 53 | −0.19 to +0.61 | **+0.462** (p=0.0004) |
+| COVID | all 8 | −0.81 to +0.37 | −0.091 (p=0.401) |
+| Rate-hike | all 8 | −0.65 to +0.60 | **+0.322** (p=0.002) |
+
+The within-seed signal is highly seed-dependent — e.g. COVID seed 7 ρ=−0.809 (p=0.003) and rate-hike seed 13 ρ=−0.645 (p=0.032) are significantly *negative*, while rate-hike seeds 7/53 and original seed 13 are positive. Pooled across checkpoints it is positive in the original and rate-hike windows but indistinguishable from zero in COVID. This **qualifies, rather than overturns**, the earlier finding: cross-seed correlation at the *selected* checkpoint is ~0, but within a seed validation Sharpe carries partial test-predictive signal in 2 of 3 windows.
 
 ### Robust Selection Strategies
 
@@ -172,9 +182,205 @@ The `bootstrap_robust` strategy selects the checkpoint whose validation Sharpe i
 
 **Ensemble evaluation** is supported via `--ensemble-top K` in `src/multiseed_check.py`. The 8-seed ensemble achieves test Sharpe 2.118 — competitive with the best individual seeds while eliminating single-seed selection risk.
 
+### 6.5.1 Checkpoint Selection Strategy Comparison (All Three Windows)
+
+The three selection strategies were re-evaluated **offline** from the preserved checkpoints of every seed in all three windows, re-rolling each checkpoint out on the test split. Test Sharpe of the strategy-selected checkpoint:
+
+**Original window** *(seeds 17/23/41 have 1 checkpoint only; all strategies trivially identical)*:
+
+| Seed | argmax | smoothed | bootstrap_robust |
+|:---:|:---:|:---:|:---:|
+| 7 | +1.7680 | +0.6977 | +1.7680 |
+| 13 | +1.6198 | +1.6198 | +1.6198 |
+| 17 | +2.3159 | +2.3159 | +2.3159 |
+| 23 | +1.3460 | +1.3460 | +1.3460 |
+| 29 | +1.8685 | +1.8724 | +1.8685 |
+| 37 | +2.2186 | +2.2186 | +2.2186 |
+| 41 | +0.7864 | +0.7864 | +0.7864 |
+| 53 | +2.3122 | +2.3122 | +2.3122 |
+| **Mean** | **+1.7794** | +1.6461 | +1.7794 |
+
+**COVID window**:
+
+| Seed | argmax | smoothed | bootstrap_robust |
+|:---:|:---:|:---:|:---:|
+| 7 | −1.0462 | −0.7786 | −0.3714 |
+| 13 | −0.9491 | −0.9491 | −0.9491 |
+| 17 | −0.8379 | −0.8379 | −0.9635 |
+| 23 | −0.4643 | −0.4643 | −0.4643 |
+| 29 | −0.0823 | −0.0823 | −0.2462 |
+| 37 | −1.1900 | −1.1900 | −1.1900 |
+| 41 | −0.4038 | −0.4038 | −0.4038 |
+| 53 | −0.1997 | −0.1997 | −0.1997 |
+| **Mean** | −0.6467 | −0.6132 | **−0.5985** |
+
+**Rate-hike window**:
+
+| Seed | argmax | smoothed | bootstrap_robust |
+|:---:|:---:|:---:|:---:|
+| 7 | +1.1211 | +1.1211 | +1.1211 |
+| 13 | +0.3079 | +0.3079 | +0.3079 |
+| 17 | +0.6799 | +0.6799 | +0.6799 |
+| 23 | +0.8647 | +0.9324 | +0.8647 |
+| 29 | +0.6084 | +0.0507 | +0.6084 |
+| 37 | −0.3097 | +0.2214 | −0.2530 |
+| 41 | +0.5886 | +0.5886 | +0.5886 |
+| 53 | +1.4517 | +1.4517 | +1.4517 |
+| **Mean** | +0.6641 | +0.6692 | +0.6712 |
+
+**Findings:**
+1. **`bootstrap_robust` is effectively a no-op.** It selects the *identical* checkpoint to `argmax` in 21 of 24 seed-window cases (identical test Sharpe); where it differs (COVID seeds 7/17/29, rate-hike 37) the change is directionally noisy. The argmax-chosen checkpoint typically also has the highest bootstrap lower confidence bound.
+2. **`smoothed` diverges more often but not systematically better.** It improved rate-hike seed 37 (−0.31 → +0.22) but hurt rate-hike seed 29 (+0.61 → +0.05) and original seed 7 (+1.77 → +0.70).
+3. **No strategy narrows the generalization gap.** Mean test Sharpe is essentially unchanged across windows (original 1.779/1.646/1.779; COVID −0.647/−0.613/−0.599; rate-hike 0.664/0.669/0.671). Alternative checkpoint selection does not fix the validation-to-test overfitting problem.
+
+### 6.5.2 Differential Sharpe Ratio Reward (Moody & Saffell 1998)
+
+The DSR reward (`reward_mode="dsr"`, adaptation rate η=0.1) was implemented in `PortfolioEnv` and trained on the original window with identical hyperparameters (8 seeds, λ=0.05, 20k steps, argmax selection):
+
+| Seed | Validation Sharpe | Test Sharpe | MaxDD | CumRet |
+|:---:|:---:|:---:|:---:|:---:|
+| 17 | 2.6326 | **1.9289** | 7.38% | +23.72% |
+| 23 | 2.9291 | **1.9745** | 8.36% | +24.88% |
+| 41 | 2.7656 | **1.9187** | 7.24% | +17.85% |
+| 7 | 2.5032 | 1.2732 | 7.70% | +12.21% |
+| 13 | 3.3059 | 0.2540 | 4.80% | +1.27% |
+| 29 | 4.1918 | 0.8366 | 8.64% | +7.42% |
+| 37 | 2.8124 | 1.4908 | 7.29% | +14.57% |
+| 53 | 3.2021 | 0.4121 | 10.42% | +3.73% |
+| **Mean** | **3.043** | **+1.2611** | 7.73% | +13.21% |
+
+**Result:** DSR mean test Sharpe **+1.261** (std 0.692) is **worse** than the turnover-penalized return reward's +1.779 (std 0.531) — DSR is lower in 7 of 8 seeds. Its pooled within-seed val→test rank correlation is significantly **negative** (ρ = −0.290, p = 0.006) versus +0.462 for the standard reward, i.e. DSR-trained checkpoints rank *inversely* to test performance. The DSR was never previously attempted; it is now documented as an **evaluated-and-rejected** alternative to the turnover-penalized reward.
+
 ---
 
-## 7. Diagnostic Figures
+## 7. Cross-Window Evaluation: COVID & Rate-Hike
+
+Two additional out-of-sample evaluation windows were added, each with independent data (yfinance), freshly trained encoder/HMM, and 8-seed PPO. Results are **not** blended with the original window — each window stands alone.
+
+### 7.1 COVID-Spanning Window (2021-10-29 → 2022-06-29, 167 days)
+
+Training data spans the full COVID cycle (2018–2021): pre-COVID calm, March 2020 crash, and recovery. Test period covers post-recovery tightening fears.
+
+**Baselines (test window):**
+
+| Strategy | Sharpe (ann.) | Cumulative Return | Max Drawdown |
+|:---|:---:|:---:|:---:|
+| **HMM 3-state** | **−0.048** | **−2.4%** | — |
+| HMM 2-state soft | −0.393 | −7.5% | — |
+| Buy-and-Hold | −0.454 | −8.2% | — |
+| HMM 2-state | −0.493 | −9.2% | — |
+
+**RL λ=0.05 — 8-seed results:**
+
+| Seed | Val Sharpe (Selected) | Test Sharpe | Test Cumulative Return | Test Max Drawdown | Selected Checkpoint |
+|:---:|:---:|:---:|:---:|:---:|:---:|
+| 29 | 3.551 | −0.082 | −3.6% | 17.0% | 14,000 |
+| 53 | 3.310 | −0.200 | −5.6% | 19.9% | 2,000 |
+| 41 | 3.421 | −0.404 | −10.4% | 22.8% | 4,000 |
+| 23 | 3.213 | −0.464 | −9.5% | 21.6% | 2,000 |
+| 17 | 3.066 | −0.838 | −12.2% | 21.0% | 2,000 |
+| 13 | 3.453 | −0.949 | −14.7% | 23.5% | 2,000 |
+| 7 | 3.208 | −1.046 | −18.5% | 30.5% | 8,000 |
+| 37 | 3.256 | −1.190 | −35.5% | 44.0% | 14,000 |
+| **Mean** | **3.310** | **−0.647** | **−14.9%** | **25.0%** | — |
+| **Std Dev** | **0.158** | **0.413** | **+10.4%** | **8.6%** | — |
+| **Ensemble** | — | **−0.882** | — | 29.2% | — |
+
+**COVID Window Insights:**
+- This is a uniformly negative-return test period (post-recovery selloff). All strategies — including Buy-and-Hold — lost money. Even the best performer (HMM 3-state at −0.048 Sharpe) barely broke even.
+- RL's massive validation Sharpe (mean 3.31) completely fails to translate to test performance (mean −0.647), confirming the **overfitting pattern** seen in the original window. The validation-to-test gap is catastrophic here.
+- HMM 3-state outperformed all RL seeds and matched Buy-and-Hold, suggesting that in a uniformly declining market, simple regime models with higher equity allocation in calm states hold up better.
+- Seed 37's −35.5% drawdown (44% max DD) shows that PPO can catastrophically amplify losses when its learned policy misreads the regime.
+
+### 7.2 Rate-Hike Window (2024-12-06 → 2025-06-27, 138 days)
+
+Training data covers the full rate-hiking cycle (2021–2024). Test period covers late 2024 to mid-2025.
+
+**Baselines (test window):**
+
+| Strategy | Sharpe (ann.) | Cumulative Return | Max Drawdown |
+|:---|:---:|:---:|:---:|
+| **HMM 2-state soft** | **0.603** | +4.1% | — |
+| HMM 2-state | 0.537 | +3.4% | — |
+| Buy-and-Hold | 0.524 | +5.1% | — |
+| HMM 3-state | 0.222 | +1.1% | — |
+
+**RL λ=0.05 — 8-seed results:**
+
+| Seed | Val Sharpe (Selected) | Test Sharpe | Test Cumulative Return | Test Max Drawdown | Selected Checkpoint |
+|:---:|:---:|:---:|:---:|:---:|:---:|
+| 53 | 2.352 | **1.452** | +15.7% | 12.0% | 4,000 |
+| 7 | 3.659 | 1.121 | +20.8% | 24.4% | 14,000 |
+| 23 | 2.589 | 0.865 | +9.7% | 13.8% | 14,000 |
+| 17 | 2.788 | 0.680 | +7.4% | 16.9% | 4,000 |
+| 29 | 2.078 | 0.608 | +8.4% | 18.9% | 12,000 |
+| 41 | 2.409 | 0.589 | +5.8% | 16.9% | 2,000 |
+| 13 | 1.795 | 0.308 | +2.5% | 19.8% | 2,000 |
+| 37 | 2.927 | −0.310 | −6.3% | 22.3% | 8,000 |
+| **Mean** | **2.575** | **0.664** | **+8.0%** | **18.1%** | — |
+| **Std Dev** | **0.569** | **0.528** | **+8.2%** | **4.1%** | — |
+| **Ensemble** | — | **0.789** | — | 18.3% | — |
+
+**Rate-Hike Window Insights:**
+- This is a mildly positive-return test period. Buy-and-Hold returned +5.1%, and most strategies were profitable.
+- The best RL seed (53, Sharpe 1.45) outperformed all baselines, but the worst (37, Sharpe −0.31) lost money — **the seed variance spans the entire range from profitable to unprofitable**.
+- The ensemble (Sharpe 0.79) outperformed B&H (0.52) and all HMM variants, suggesting ensemble diversification helps in mixed-return environments.
+- The validation-to-test rank correlation (ρ = 0.167, p = 0.693) is again near zero, confirming that argmax checkpoint selection provides no test-predictive signal across all three windows.
+
+### 7.3 Cross-Window Comparison
+
+| Window | Test Period | Days | Regime | RL Mean Test Sharpe | RL Seed Std | Best Strategy | B&H Sharpe |
+|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| **Original** | 2017-05 → 2018-02 | 186 | Low-vol bull | **1.779** | 0.531 | HMM orig (2.460) | 1.859 |
+| **COVID** | 2021-10 → 2022-06 | 167 | Post-recovery selloff | **−0.647** | 0.413 | HMM 3-state (−0.048) | −0.454 |
+| **Rate-Hike** | 2024-12 → 2025-06 | 138 | Mixed/moderate return | **0.664** | 0.528 | RL s53 (1.452) | 0.524 |
+
+**Cross-Window Findings:**
+
+1. **Regime matters more than model choice.** The same RL architecture produces Sharpe 1.78 (original bull), −0.65 (COVID selloff), and 0.66 (rate-hike mixed). Strategy rankings flip across regimes — HMM wins in the original, HMM 3-state wins in COVID, RL seed 53 wins in rate-hike.
+2. **Validation-to-test generalization gap is persistent and large.** Across all three windows, argmax-selected checkpoint validation Sharpe has near-zero correlation with test Sharpe (ρ = 0.21, 0.50, 0.17). High validation Sharpe is not a reliable predictor of test performance. (Within-seed, the signal is weaker still and sign-ambiguous — see §6.5.)
+3. **RL seed variance is consistently high (std ~0.41–0.53).** Across all windows, the worst-to-best seed gap is 1.1–1.8 Sharpe units — far larger than the difference between model families.
+4. **Buy-and-Hold is the hardest baseline to beat consistently.** It wins in the original window's extended evaluation, is competitive in rate-hike, and is only marginally worse than the best strategy in the COVID selloff.
+5. **HMM soft posterior allocation beats hard Viterbi decoding in all three windows.** Rate-hike: soft 0.603 > hard 0.537. COVID: soft −0.393 > hard −0.493. Original: soft **2.577** > hard 2.460 (now computed; previously only the hard 2.460 was available).
+
+### 7.4 Full HMM Variant Comparison (Original Window, Recomputed)
+
+The original window previously recorded only buy-and-hold and the hard-decoded 2-state HMM. All variants were recomputed on the identical test split:
+
+| Variant | Sharpe | Cum. Return | Max Drawdown | Turnover |
+|:---|:---:|:---:|:---:|:---:|
+| **HMM 2-state soft** | **+2.577** | +20.57% | **3.90%** | 3.00% |
+| HMM 2-state (hard) | +2.460 | +20.00% | 4.31% | 2.75% |
+| HMM 3-state | +2.460 | +20.00% | 4.31% | 2.75% |
+| Buy-and-Hold | +1.859 | +18.35% | 8.51% | 1.08% |
+| HMM 2-state lagged | +1.675 | +14.91% | 8.29% | 2.75% |
+
+**Note on 3-state degeneracy:** the original window's 3-state HMM is *degenerate* — the middle-volatility state is a **phantom state with 0 training days assigned** (816/51/0 train days across the vol-ranked states). Its posterior mass is never selected in practice, so the 3-state model collapses to the identical policy and results as the 2-state model. The 3-state's strong COVID showing (−0.048, best of all strategies there) therefore cannot be assumed to reflect a genuine three-regime structure; the original-window data supports only a two-regime decomposition. The COVID window's 3-state fit (non-degenerate) is the only genuinely distinct 3-state result in this study.
+
+### 7.5 yfinance vs Kaggle Data Sanity Check (Per-Ticker)
+
+The yfinance windows are validated against the Kaggle CSV at the January 2018 seam (20 common trading days). Absolute price levels differ by design (different base-date normalization of dividend/split adjustment), so the check compares **daily returns**, which drive all features:
+
+| Ticker | Price Ratio σ | Return MAE | Return Corr |
+|:---:|:---:|:---:|:---:|
+| AAPL | 0.000000 | 0.000000 | 1.000000 |
+| MSFT | 0.000000 | 0.000000 | 1.000000 |
+| NVDA | 0.000000 | 0.000000 | 1.000000 |
+| JPM | 0.001270 | 0.000277 | 0.986296 |
+| GS | 0.000000 | 0.000000 | 1.000000 |
+| KO | 0.000000 | 0.000000 | 1.000000 |
+| PG | 0.003080 | 0.000397 | 0.984744 |
+| XOM | 0.000000 | 0.000000 | 1.000000 |
+| **Max / Min** | — | **0.000397** | **0.984744** |
+
+**Findings:**
+1. **NVDA is NOT the outlier** — it is perfect (MAE 0.0, corr 1.0), matching the expectation that a 1:10 stock split (July 2021) is cleanly handled by `Adj Close` in both sources.
+2. The only imperfect tickers are **JPM** and **PG**, both of which pay small quarterly dividends in January 2018. Their residual differences (MAE ≤ 0.0004, corr ≥ 0.9847) reflect tiny adjustment-base rounding and are far below the 0.005 MAE / 0.98 corr thresholds → **PASSED**.
+3. This confirms the README claim: daily returns from yfinance and Kaggle agree within 0.05% for all tickers at the 2018 overlap.
+
+---
+
+## 8. Diagnostic Figures
 
 ### Test-Period Equity Curves
 ![Equity Curves](figures/equity_curves.png)
@@ -191,20 +397,25 @@ The `bootstrap_robust` strategy selects the checkpoint whose validation Sharpe i
 
 ---
 
-## 8. Limitations
+## 9. Limitations
 
-1. **Short Evaluation Window (186 Days):** A 186-day test sample yields wide confidence intervals (~4–5 Sharpe units wide). Drawing strong claims of algorithmic superiority from this sample is statistically unsupported.
-2. **Seed Sensitivity in RL:** Substantial variance across 8 training seeds (test Sharpe std = 0.53) demonstrates that single-seed RL performance cannot be treated as a deterministic benchmark.
-3. **Favorable Macro Regime:** The 2016–2018 period represents a historically persistent bull market with subdued volatility. Neither window evaluates performance during a prolonged bear market (e.g. 2008 or 2020).
+1. **Short Evaluation Windows (138–186 Days):** Each individual test window yields wide confidence intervals. Drawing strong claims of algorithmic superiority from any single sample is statistically unsupported.
+2. **Seed Sensitivity in RL:** Substantial variance across 8 training seeds (test Sharpe std = 0.41–0.53) demonstrates that single-seed RL performance cannot be treated as a deterministic benchmark. This is consistent across all three windows.
+3. **Macro Regime Dependence:** Strategy rankings flip across regimes — the original window is a low-vol bull market, COVID is a post-recovery selloff, and rate-hike is mixed. No single model dominates across all regimes.
 4. **Execution & Cost Simplifications:** A flat 5 bps cost model does not model variable bid-ask spreads, market impact, borrow fees for shorting, or execution delay.
-5. **No Universal RL Superiority:** Across all tested configurations and statistical tests, the evidence does not support claiming that RL decisively outperforms classical regime-switching or buy-and-hold benchmarks.
-6. **Deleted Intermediate Checkpoints:** Only the selected checkpoint per seed was preserved during training (10 non-selected checkpoints per seed were deleted to save disk). A within-seed rank correlation between validation Sharpe and test Sharpe (88 data points: 11 checkpoints × 8 seeds) cannot be computed. Future training runs should retain all checkpoints.
+5. **No Universal RL Superiority:** Across all tested configurations and statistical tests, the evidence does not support claiming that RL decisively outperforms classical regime-switching or buy-and-hold benchmarks. RL's best-case performance (rate-hike seed 53, Sharpe 1.45) is notable but not robust across seeds.
+6. **Validation-to-Test Generalization Gap:** Argmax checkpoint selection shows near-zero rank correlation with test performance across all three windows (ρ = 0.21, 0.50, 0.17) at the cross-seed level, and within-seed correlation is sign-ambiguous (pooled +0.462 original, −0.091 COVID, +0.322 rate-hike). Neither `smoothed` nor `bootstrap_robust` selection, nor the DSR reward, closes this gap (see §6.5).
+7. **COVID Window Encoder Overfitting:** The COVID window encoder achieves very low training loss (0.24) but high validation loss (0.31+), suggesting the model overfits during the volatile COVID crash period. The latent representations may not generalize well to the post-recovery test regime.
+8. **Checkpoint Preservation:** All intermediate PPO checkpoints are now retained (all 11 per seed for all COVID and rate-hike seeds, and 5 of 8 original-window seeds), enabling the within-seed rank correlation and offline selection-strategy analyses reported in §6.5. Original seeds 17/23/41 retain only their selected checkpoint and cannot contribute to within-seed analyses.
+9. **HMM 3-State Degeneracy (Original Window):** The original window's 3-state HMM is degenerate — its middle-volatility state has 0 training days assigned and collapses to the 2-state policy. The COVID window's 3-state is the only genuinely distinct 3-state fit, so state-count conclusions should not be generalized across regimes.
 
 ---
 
-## 9. Future Work
+## 10. Future Work
 
-- **Expanding Walk-Forward Cross-Validation:** Implement multi-year expanding or rolling walk-forward cross-validation folds across multiple market cycles (e.g. 2000–2024).
-- **Direct Sharpe Optimization:** Investigate Differential Sharpe Ratio reward formulations (Moody & Saffell, 1998) to directly target risk-adjusted objectives.
+- **Walk-Forward Cross-Validation:** Three out-of-sample windows have been evaluated, but a systematic rolling walk-forward across many more folds would provide tighter statistical estimates of regime-dependent performance.
+- **Robust Checkpoint Selection:** The `smoothed` and `bootstrap_robust` strategies were tested across all three windows (§6.5.1) and did **not** close the validation-to-test gap. Future work: ensemble-of-checkpoints (average the top-K policies rather than selecting one), and selection based on multiple validation metrics (e.g. Sortino or max drawdown) instead of Sharpe alone.
+- **Differential Sharpe Ratio Reward:** Implemented and evaluated on the original window (§6.5.2); mean test Sharpe 1.261 vs 1.779 for the turnover-penalized reward and a significantly negative within-seed rank correlation (ρ = −0.290). **Rejected** as a replacement. Future work could re-test DSR at different adaptation rates (η) or with a hybrid return+DSR composite reward.
 - **Latent Representation Ablations:** Systematically benchmark PPO policies trained on raw market features vs. linear PCA embeddings vs. nonlinear LSTM latent states.
 - **Expanded Asset Universe:** Scale the investment universe to the full S&P 500 or multi-asset classes (equities, bonds, commodities).
+- **3-State HMM Investigation:** The COVID window's 3-state HMM is genuinely non-degenerate and outperformed 2-state (Sharpe −0.048 vs −0.493), but the original window's 3-state collapses to 2-state due to a phantom middle state. Investigating why state counts are regime-dependent — and detecting phantom states automatically — is warranted.

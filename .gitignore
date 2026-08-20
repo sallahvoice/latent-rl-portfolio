@@ -1,0 +1,57 @@
+# ── Raw data (Kaggle CSV — not ours to redistribute) ─────────────────────────
+data/raw/
+
+# ── Processed artifacts (regenerable pipeline outputs) ───────────────────────
+data/processed/
+
+# ── Python cache & bytecode ──────────────────────────────────────────────────
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.py[cod]
+*$py.class
+
+# ── Virtual environments ──────────────────────────────────────────────────────
+.venv/
+venv/
+env/
+.env/
+ENV/
+env.bak/
+venv.bak/
+*_venv/
+
+# ── Matplotlib & general cache ───────────────────────────────────────────────
+.matplotlib/
+.cache/
+.cache/matplotlib/
+.config/matplotlib/
+
+# ── Testing & coverage ───────────────────────────────────────────────────────
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.hypothesis/
+
+# ── Editor & OS artefacts ────────────────────────────────────────────────────
+.DS_Store
+.DS_Store?
+._*
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# ── Jupyter notebooks & checkpoints ──────────────────────────────────────────
+.ipynb_checkpoints/
+*.ipynb
+
+# ── Build & distribution ─────────────────────────────────────────────────────
+dist/
+build/
+*.egg-info/
+

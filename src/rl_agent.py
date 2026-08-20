@@ -409,6 +409,7 @@ def train_policy(
     config: PPOConfig,
     turnover_penalty_lambda: float = 0.0,
     selection_mode: str = "argmax",
+    reward_mode: str = "return",
 ) -> dict[str, Any]:
     """Train PPO, promote its best validation checkpoint, and audit that policy."""
     if config.total_timesteps < config.evaluation_frequency:
@@ -425,7 +426,11 @@ def train_policy(
     bounds = split_bounds(data.dates, cutoffs_path)
     if bounds["train"] != (data.train_start, data.train_end):
         raise RuntimeError("Environment train bounds disagree with split_cutoffs.json.")
-    env_config = PortfolioEnvConfig(episode_length=250, turnover_penalty_lambda=turnover_penalty_lambda)
+    env_config = PortfolioEnvConfig(
+        episode_length=250,
+        turnover_penalty_lambda=turnover_penalty_lambda,
+        reward_mode=reward_mode,
+    )
     training_environment = Monitor(make_environment(data, env_config))
     training_environment.reset(seed=config.seed)
     validation_environment = make_full_validation_environment(data, bounds["validation"])
@@ -533,6 +538,10 @@ def parse_args() -> argparse.Namespace:
         "--selection-mode", choices=["argmax", "smoothed", "bootstrap_robust"], default="argmax",
         help="Checkpoint selection strategy. 'argmax' reproduces current behavior.",
     )
+    parser.add_argument(
+        "--reward-mode", choices=["return", "dsr"], default="return",
+        help="Policy-gradient reward: 'return' (net_return - λ*turnover) or 'dsr' (Moody & Saffell differential Sharpe).",
+    )
     return parser.parse_args()
 
 
@@ -546,7 +555,7 @@ def main() -> None:
     result = train_policy(
         args.features, args.latents, args.cutoffs, args.output_dir, args.figures_dir,
         config, turnover_penalty_lambda=args.turnover_penalty,
-        selection_mode=args.selection_mode,
+        selection_mode=args.selection_mode, reward_mode=args.reward_mode,
     )
     diagnostics = result["diagnostics"]
     print(

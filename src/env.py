@@ -64,6 +64,17 @@ class PortfolioEnvConfig:
 
     Capital accounting is never affected by this flag.
     """
+    reward_mode: str = "return"
+    """Reward signal seen by the agent.
+
+    - ``"return"`` (default): ``net_return - λ * turnover`` as before.
+    - ``"dsr"``: Moody & Saffell (1998) Differential Sharpe Ratio of the net
+      returns, minus ``λ * turnover``.  Portfolio value accounting is always
+      unchanged; only the policy-gradient reward differs.
+    """
+    dsr_eta: float = 0.1
+    """Exponential-decay adaptation rate for the Differential Sharpe Ratio
+    (Moody & Saffell 1998).  A higher value tracks recent returns more quickly."""
 
 
 def _return_columns(features: pd.DataFrame) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -178,6 +189,10 @@ class PortfolioEnv(gym.Env[np.ndarray, np.ndarray]):
             raise ValueError("transaction_cost_rate must be between 0 and 1% per unit turnover.")
         if config.turnover_penalty_lambda < 0:
             raise ValueError("turnover_penalty_lambda must be non-negative.")
+        if config.reward_mode not in ("return", "dsr"):
+            raise ValueError("reward_mode must be 'return' or 'dsr'.")
+        if config.dsr_eta <= 0 or config.dsr_eta > 1:
+            raise ValueError("dsr_eta must be in (0, 1].")
         if not (0 <= train_start < train_end <= len(self.latent_states)):
             raise ValueError("Train bounds must be a non-empty interval within the data.")
         if train_end - train_start <= config.episode_length:
@@ -207,11 +222,39 @@ class PortfolioEnv(gym.Env[np.ndarray, np.ndarray]):
         self.current_weights = self._cash_weights()
         self.portfolio_value = 1.0
         self._portfolio_peak = 1.0  # tracks running peak for drawdown obs
+        # DSR (Moody & Saffell 1998) recursive statistics.
+        self._dsr_A = 0.0  # EMA of returns
+        self._dsr_B = 0.0  # EMA of squared returns
 
     def _cash_weights(self) -> np.ndarray:
         weights = np.zeros(self.asset_count, dtype=np.float64)
         weights[-1] = 1.0
         return weights
+
+    def _dsr_reward(self, net_return: float) -> float:
+        """Differential Sharpe Ratio of a single net return (Moody & Saffell 1998).
+
+        Maintains recursive EMA statistics ``A`` (returns) and ``B`` (squared
+        returns) and returns the differential update to the Sharpe ratio:
+
+            DSR_t = (B_{t-1} ΔA_t - ½ A_{t-1} ΔB_t) / (B_{t-1} − A_{t-1}²)^{3/2}
+
+        with ``ΔA_t = r_t − A_{t-1}`` and ``ΔB_t = r_t² − B_{t-1}``.  On the
+        first step the denominator is zero and the reward is 0.
+        """
+        eta = self.config.dsr_eta
+        A_prev, B_prev = self._dsr_A, self._dsr_B
+        delta_A = net_return - A_prev
+        delta_B = net_return * net_return - B_prev
+        variance = B_prev - A_prev * A_prev
+        if variance <= 0.0:
+            reward = 0.0
+        else:
+            reward = (B_prev * delta_A - 0.5 * A_prev * delta_B) / variance ** 1.5
+        # Update recursive EMA statistics for the next step.
+        self._dsr_A = A_prev + eta * delta_A
+        self._dsr_B = B_prev + eta * delta_B
+        return float(reward)
 
     def _observation(self) -> np.ndarray:
         if self.current_index is None:
@@ -245,6 +288,8 @@ class PortfolioEnv(gym.Env[np.ndarray, np.ndarray]):
         self.current_weights = self._cash_weights()
         self.portfolio_value = 1.0
         self._portfolio_peak = 1.0  # reset at start of every episode
+        self._dsr_A = 0.0
+        self._dsr_B = 0.0
         return self._observation(), {"start_index": start_index, "start_date": self._date_at(start_index)}
 
     def _date_at(self, position: int) -> str | None:
@@ -282,9 +327,13 @@ class PortfolioEnv(gym.Env[np.ndarray, np.ndarray]):
         self.current_index = return_index
         self.steps_elapsed += 1
         terminated = self.steps_elapsed == self.config.episode_length
-        # RL reward = net_return minus optional turnover-penalty term.
-        # lambda=0 (default) reproduces the original behaviour exactly.
-        rl_reward = net_return - self.config.turnover_penalty_lambda * turnover
+        # RL reward = net_return (or DSR) minus optional turnover-penalty term.
+        # lambda=0 (default) and reward_mode='return' reproduce the original.
+        if self.config.reward_mode == "dsr":
+            base_reward = self._dsr_reward(net_return)
+        else:
+            base_reward = net_return
+        rl_reward = base_reward - self.config.turnover_penalty_lambda * turnover
         info: dict[str, Any] = {
             "date": self._date_at(return_index),
             "gross_return": gross_return,

@@ -538,8 +538,11 @@ class EvaluateConfig:
     figures_dir: Path = Path("reports/figures")
     hmm_states: int = 2
     hmm_seed: int = 42
+    hmm_stickiness: float = 0.0
     # Extra strategies injected from the λ-sweep (label → checkpoint_path)
     extra_rl_checkpoints: dict[str, Path] = field(default_factory=dict)
+    # Ensemble: list of RL checkpoint paths to average
+    ensemble_checkpoints: list[Path] = field(default_factory=list)
 
 
 def run_evaluation(cfg: EvaluateConfig) -> dict[str, Any]:
@@ -564,7 +567,7 @@ def run_evaluation(cfg: EvaluateConfig) -> dict[str, Any]:
     test_start_pos = int(data.dates.get_loc(pd.Timestamp(cutoffs["test"]["start"])))
     hmm_fit = fit_hmm(features, data.tickers, data.train_end, n_states=cfg.hmm_states, random_state=cfg.hmm_seed)
     hmm_env, hmm_start = make_test_environment(data, cfg.cutoffs_path)
-    hmm_policy = HMMPolicy(hmm_fit, features, data.tickers, test_start_pos)
+    hmm_policy = HMMPolicy(hmm_fit, features, data.tickers, test_start_pos, stickiness=cfg.hmm_stickiness)
     hmm_result = rollout(hmm_env, hmm_start, hmm_policy)
 
     strategy_results: dict[str, RolloutResult] = {
@@ -577,6 +580,29 @@ def run_evaluation(cfg: EvaluateConfig) -> dict[str, Any]:
     for label, ckpt_path in cfg.extra_rl_checkpoints.items():
         print(f"Running extra RL rollout: {label} ({ckpt_path.name})")
         strategy_results[label] = run_rl_test(ckpt_path, data, cfg.cutoffs_path)
+
+    # Run ensemble if requested
+    if cfg.ensemble_checkpoints:
+        from stable_baselines3 import PPO as _PPO
+        from rl_agent import EnsemblePolicy
+
+        policies = []
+        for ecp in cfg.ensemble_checkpoints:
+            if not ecp.is_file():
+                print(f"[WARNING] Ensemble checkpoint not found, skipping: {ecp}", file=sys.stderr)
+                continue
+            policies.append(_PPO.load(str(ecp), device="cpu"))
+        if policies:
+            ensemble = EnsemblePolicy(policies)
+            env_e, start_e = make_test_environment(data, cfg.cutoffs_path)
+            ensemble_label = f"RL Ensemble ({len(policies)} checkpoints)"
+
+            def _ensemble_action(obs: np.ndarray, step: int, _ens: EnsemblePolicy = ensemble) -> np.ndarray:
+                action, _ = _ens.predict(obs, deterministic=True)
+                return np.asarray(action, dtype=np.float64)
+
+            strategy_results[ensemble_label] = rollout(env_e, start_e, _ensemble_action)
+            print(f"Ensemble rollout done: {len(policies)} policies averaged.")
 
     # Compute metrics
     metrics_list = [compute_all_metrics(res, label) for label, res in strategy_results.items()]
@@ -716,6 +742,20 @@ def parse_args() -> argparse.Namespace:
             "Example: --extra-checkpoints 'RL λ=0.01:data/processed/ppo_lambda_0.01.zip'"
         ),
     )
+    parser.add_argument(
+        "--hmm-stickiness",
+        type=float,
+        default=0.0,
+        help="Self-transition bias for the HMM baseline (default: 0.0).",
+    )
+    parser.add_argument(
+        "--ensemble-checkpoints", nargs="*", default=[],
+        metavar="PATH",
+        help=(
+            "RL checkpoint .zip files to average into an ensemble policy. "
+            "Example: --ensemble-checkpoints ckpt1.zip ckpt2.zip ckpt3.zip"
+        ),
+    )
     return parser.parse_args()
 
 
@@ -740,7 +780,9 @@ def main() -> None:
         figures_dir=args.figures_dir,
         hmm_states=args.hmm_states,
         hmm_seed=args.hmm_seed,
+        hmm_stickiness=args.hmm_stickiness,
         extra_rl_checkpoints=extra,
+        ensemble_checkpoints=[Path(p) for p in args.ensemble_checkpoints],
     )
     run_evaluation(cfg)
 

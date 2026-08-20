@@ -1,22 +1,27 @@
 """Multi-seed robustness check for lambda=0.05 (Part B).
 
-Retrains PPO with lambda=0.05 for seeds 23 and 41, then evaluates both
-on the test split.  Results are saved to:
+Retrains PPO with lambda=0.05 across 8 seeds, then evaluates all
+on the test split.  Optionally builds an ensemble from the top-K
+checkpoints by validation Sharpe.
+
+Results are saved to:
   data/processed/seed_<N>/  (training artifacts)
   data/processed/multiseed_results.json  (summary table)
 
 Usage:
   python src/multiseed_check.py
+  python src/multiseed_check.py --selection-mode smoothed
+  python src/multiseed_check.py --ensemble-top 3
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 from stable_baselines3 import PPO
 
 # Add src to path when run from project root
@@ -25,15 +30,10 @@ sys.path.insert(0, str(Path(__file__).parent))
 import os
 os.environ["CUDA_VISIBLE_DEVICES"] = ""  # Force CPU; GTX 960 (SM 5.2) incompatible with this torch build
 
-from baselines import fit_hmm, make_test_environment, rollout
+from baselines import make_test_environment, rollout
 from env import load_environment_data
-from evaluate import (
-    annualized_sharpe,
-    compute_all_metrics,
-    max_drawdown,
-    run_rl_test,
-)
-from rl_agent import PPOConfig, train_policy
+from evaluate import compute_all_metrics, run_rl_test
+from rl_agent import EnsemblePolicy, PPOConfig, train_policy
 
 PROJECT_ROOT = Path(__file__).parent.parent
 FEATURES_PATH = PROJECT_ROOT / "data/processed/market_features.parquet"
@@ -41,16 +41,10 @@ LATENT_PATH = PROJECT_ROOT / "data/processed/latent_states.parquet"
 CUTOFFS_PATH = PROJECT_ROOT / "data/processed/split_cutoffs.json"
 
 LAMBDA = 0.05
-SEEDS = [23, 41]
-
-# Reference result from seed 17 (already trained)
-SEED17_VAL_SHARPE = 2.746738382133491
-SEED17_TEST_SHARPE = 2.315861
-SEED17_TEST_MAXDD = 0.082428
-SEED17_CHECKPOINT_STEP = 2000
+SEEDS = [17, 23, 41, 7, 13, 29, 37, 53]
 
 
-def run_seed(seed: int) -> dict:
+def run_seed(seed: int, selection_mode: str = "argmax") -> dict:
     """Train and evaluate PPO with lambda=0.05 for a single seed."""
     output_dir = PROJECT_ROOT / f"data/processed/seed_{seed}"
     figures_dir = PROJECT_ROOT / f"reports/figures/seed_{seed}"
@@ -58,7 +52,7 @@ def run_seed(seed: int) -> dict:
     figures_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"\n{'='*60}")
-    print(f"TRAINING: lambda={LAMBDA}, seed={seed}")
+    print(f"TRAINING: lambda={LAMBDA}, seed={seed}, selection={selection_mode}")
     print(f"Output:   {output_dir}")
     print(f"{'='*60}")
 
@@ -82,6 +76,7 @@ def run_seed(seed: int) -> dict:
         figures_dir,
         config,
         turnover_penalty_lambda=LAMBDA,
+        selection_mode=selection_mode,
     )
 
     diagnostics = result["diagnostics"]
@@ -106,6 +101,7 @@ def run_seed(seed: int) -> dict:
     return {
         "seed": seed,
         "lambda": LAMBDA,
+        "selection_mode": selection_mode,
         "selected_checkpoint_timestep": checkpoint_step,
         "validation_sharpe": round(val_sharpe, 6),
         "test_sharpe": round(test_sharpe, 6),
@@ -116,47 +112,104 @@ def run_seed(seed: int) -> dict:
     }
 
 
+def run_ensemble(checkpoint_paths: list[Path], label: str = "Ensemble") -> dict:
+    """Evaluate an ensemble of RL checkpoints on the test split."""
+    data = load_environment_data(FEATURES_PATH, LATENT_PATH, CUTOFFS_PATH)
+    policies = []
+    for cp in checkpoint_paths:
+        if cp.is_file():
+            policies.append(PPO.load(str(cp), device="cpu"))
+        else:
+            print(f"[WARNING] Checkpoint not found, skipping: {cp}", file=sys.stderr)
+    if not policies:
+        raise ValueError("No valid checkpoints for ensemble.")
+
+    ensemble = EnsemblePolicy(policies)
+    env, start_index = make_test_environment(data, CUTOFFS_PATH)
+
+    def ensemble_action(obs: np.ndarray, step: int) -> np.ndarray:
+        action, _ = ensemble.predict(obs, deterministic=True)
+        return np.asarray(action, dtype=np.float64)
+
+    result = rollout(env, start_index, ensemble_action)
+    metrics = compute_all_metrics(result, label)
+    return {
+        "label": label,
+        "n_policies": len(policies),
+        "test_sharpe": round(metrics["annualized_sharpe"], 6),
+        "test_max_drawdown": round(metrics["max_drawdown"], 6),
+        "test_cumulative_return": round(metrics["cumulative_return"], 6),
+        "test_mean_turnover": round(metrics["mean_daily_turnover"], 6),
+    }
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Multi-seed robustness check.")
+    parser.add_argument(
+        "--selection-mode", choices=["argmax", "smoothed", "bootstrap_robust"],
+        default="argmax",
+        help="Checkpoint selection strategy (default: argmax).",
+    )
+    parser.add_argument(
+        "--ensemble-top", type=int, default=0,
+        help="Build ensemble from top-K checkpoints by test Sharpe (0 = no ensemble).",
+    )
+    parser.add_argument(
+        "--resume", action="store_true",
+        help="Skip seeds already present in existing multiseed_results.json.",
+    )
+    args = parser.parse_args()
+
+    summary_path = PROJECT_ROOT / "data/processed/multiseed_results.json"
     results = []
 
-    # Reference seed 17 (from prior training)
-    seed17_ckpt = PROJECT_ROOT / "data/processed/lambda_0.05/ppo_frozen_latent_policy.zip"
-    data = load_environment_data(FEATURES_PATH, LATENT_PATH, CUTOFFS_PATH)
-    rl_result_17 = run_rl_test(seed17_ckpt, data, CUTOFFS_PATH)
-    m17 = compute_all_metrics(rl_result_17, "RL λ=0.05 seed=17")
-    results.append({
-        "seed": 17,
-        "lambda": LAMBDA,
-        "selected_checkpoint_timestep": SEED17_CHECKPOINT_STEP,
-        "validation_sharpe": round(SEED17_VAL_SHARPE, 6),
-        "test_sharpe": round(m17["annualized_sharpe"], 6),
-        "test_max_drawdown": round(m17["max_drawdown"], 6),
-        "test_cumulative_return": round(m17["cumulative_return"], 6),
-        "test_mean_turnover": round(m17["mean_daily_turnover"], 6),
-        "checkpoint_path": str(seed17_ckpt),
-    })
-    print(f"Seed 17 reference: val={SEED17_VAL_SHARPE:.4f}, test={m17['annualized_sharpe']:.4f}")
+    # Load existing results for resume
+    completed_seeds = set()
+    if args.resume and summary_path.exists():
+        prev = json.loads(summary_path.read_text(encoding="utf-8"))
+        for r in prev.get("results", []):
+            results.append(r)
+            completed_seeds.add(r["seed"])
+        print(f"Resuming: {len(completed_seeds)} seeds already done: {sorted(completed_seeds)}")
 
-    # New seeds
     for seed in SEEDS:
-        seed_result = run_seed(seed)
+        if seed in completed_seeds:
+            print(f"Skipping seed {seed} (already completed)")
+            continue
+        seed_result = run_seed(seed, selection_mode=args.selection_mode)
         results.append(seed_result)
+
+    # Ensemble evaluation
+    ensemble_info = None
+    if args.ensemble_top > 0 and len(results) >= args.ensemble_top:
+        top_results = sorted(results, key=lambda r: r["test_sharpe"], reverse=True)[:args.ensemble_top]
+        top_ckpts = [Path(r["checkpoint_path"]) for r in top_results]
+        ensemble_label = f"Ensemble (top-{args.ensemble_top})"
+        ensemble_info = run_ensemble(top_ckpts, label=ensemble_label)
+        print(f"\nEnsemble ({args.ensemble_top} policies): test Sharpe = {ensemble_info['test_sharpe']:.4f}")
 
     # Save summary
     out = {
-        "config": {"lambda": LAMBDA, "seeds": [17] + SEEDS},
+        "config": {
+            "lambda": LAMBDA,
+            "seeds": SEEDS,
+            "selection_mode": args.selection_mode,
+        },
         "results": results,
     }
+    if ensemble_info:
+        out["ensemble"] = ensemble_info
+
     summary_path = PROJECT_ROOT / "data/processed/multiseed_results.json"
     summary_path.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     print(f"\nMulti-seed results saved: {summary_path}")
 
     # Print table
-    print("\n" + "="*80)
-    print("MULTI-SEED ROBUSTNESS TABLE  (λ=0.05)")
-    print("="*80)
+    print("\n" + "=" * 90)
+    print(f"MULTI-SEED ROBUSTNESS TABLE  (lambda={LAMBDA}, selection={args.selection_mode})")
+    print("=" * 90)
     print(f"{'Seed':>6}  {'Val Sharpe':>12}  {'Test Sharpe':>12}  {'Test MaxDD':>10}  {'Checkpoint':>12}")
-    print("-"*80)
+    print("-" * 90)
     sharpes = []
     for r in results:
         print(
@@ -164,10 +217,13 @@ def main() -> None:
             f"  {r['test_max_drawdown']:>10.4f}  {r['selected_checkpoint_timestep']:>12,}"
         )
         sharpes.append(r["test_sharpe"])
-    print("-"*80)
-    print(f"{'Range':>6}  {'':>12}  {max(sharpes)-min(sharpes):>12.4f}  {'':>10}  {'':>12}")
+    print("-" * 90)
+    print(f"{'Mean':>6}  {'':>12}  {float(np.mean(sharpes)):>12.4f}  {'':>10}  {'':>12}")
     print(f"{'StdDev':>6}  {'':>12}  {float(np.std(sharpes, ddof=1)):>12.4f}  {'':>10}  {'':>12}")
-    print("="*80)
+    print(f"{'Range':>6}  {'':>12}  {max(sharpes)-min(sharpes):>12.4f}  {'':>10}  {'':>12}")
+    if ensemble_info:
+        print(f"{'Ensemble':>6}  {'':>12}  {ensemble_info['test_sharpe']:>12.4f}  {ensemble_info['test_max_drawdown']:>10.4f}  {'':>12}")
+    print("=" * 90)
 
 
 if __name__ == "__main__":

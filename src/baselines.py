@@ -63,6 +63,21 @@ _EQUITY_FRACTIONS: dict[int, list[float]] = {
 }
 
 
+def apply_stickiness(transmat: np.ndarray, stickiness: float) -> np.ndarray:
+    """Blend a fitted transition matrix with an identity matrix to bias toward self-transitions.
+
+    ``stickiness=0.0`` returns the original *transmat* unchanged.
+    ``stickiness=1.0`` returns a fully absorbing identity matrix.
+
+    Rows are renormalised to sum to 1 after blending.
+    """
+    n_states = transmat.shape[0]
+    identity = np.eye(n_states)
+    blended = (1.0 - stickiness) * transmat + stickiness * identity
+    row_sums = blended.sum(axis=1, keepdims=True)
+    return blended / row_sums
+
+
 # ---------------------------------------------------------------------------
 # Shared environment factory
 # ---------------------------------------------------------------------------
@@ -550,6 +565,8 @@ class HMMPolicy:
         features: pd.DataFrame,
         tickers: tuple[str, ...],
         test_start_pos: int,
+        lag_features: bool = False,
+        stickiness: float = 0.0,
     ) -> None:
         """
         Parameters
@@ -563,14 +580,26 @@ class HMMPolicy:
         test_start_pos:
             Positional index of the first test date in *features*.
             Aggregate observations starting from this row will be decoded.
+        lag_features:
+            If True, uses aggregate observations starting from ``test_start_pos - 1``
+            so that allocation at time t uses features strictly up to time t (no lookahead).
+        stickiness:
+            Self-transition bias in [0, 1).  0.0 leaves the fitted transmat
+            unchanged; higher values bias toward remaining in the current state.
         """
         self._hmm = hmm_result
+        if stickiness > 0.0:
+            self._hmm.model.transmat_ = apply_stickiness(
+                self._hmm.model.transmat_, stickiness,
+            )
         self._n_tickers = len(tickers)
 
-        # Pre-compute aggregate observations for all test rows (not yet seen
-        # during HMM fitting, so there is no look-ahead).
+        # Pre-compute aggregate observations for all test rows
         agg_all = _aggregate_features(features, tickers)
-        self._agg_test = agg_all[test_start_pos:]  # shape (n_test, 2)
+        if lag_features:
+            self._agg_test = agg_all[test_start_pos - 1 :]
+        else:
+            self._agg_test = agg_all[test_start_pos:]
         self._step_buffer: list[np.ndarray] = []
 
     def __call__(self, observation: np.ndarray, step: int) -> np.ndarray:
@@ -588,6 +617,35 @@ class HMMPolicy:
         action[-1] = 1.0 - equity_fraction  # remainder to cash
         return action
 
+    def allocate_soft(
+        self,
+        observation: np.ndarray,
+        step: int,
+        state_equity_weights: np.ndarray,
+    ) -> np.ndarray:
+        """Blend allocation by state posterior probabilities instead of hard decoding.
+
+        Parameters
+        ----------
+        observation:
+            Current environment observation (unused; kept for action_fn signature).
+        step:
+            Current step index into the test window.
+        state_equity_weights:
+            Array of length ``n_states`` giving each regime's target equity
+            allocation (e.g. ``[1.0, 0.1]`` for a 2-state model).
+        """
+        self._step_buffer.append(self._agg_test[step])
+        seq = np.vstack(self._step_buffer)
+        posterior = self._hmm.model.predict_proba(seq)[-1]  # (n_states,)
+        equity_fraction = float(np.dot(posterior, state_equity_weights))
+        n_assets = self._n_tickers + 1
+        action = np.zeros(n_assets, dtype=np.float64)
+        if equity_fraction > 0.0:
+            action[: self._n_tickers] = equity_fraction / self._n_tickers
+        action[-1] = 1.0 - equity_fraction
+        return action
+
 
 def run_hmm_regime(
     data: EnvironmentData,
@@ -595,6 +653,8 @@ def run_hmm_regime(
     cutoffs_path: Path,
     n_states: int = 3,
     random_state: int = 42,
+    lag_features: bool = False,
+    stickiness: float = 0.0,
 ) -> tuple[RolloutResult, HMMResult]:
     """Fit the HMM and roll out the regime-switching policy over the test period.
 
@@ -611,6 +671,10 @@ def run_hmm_regime(
         Number of HMM hidden states (2 or 3).
     random_state:
         Seed for reproducible HMM initialisation.
+    lag_features:
+        If True, uses aggregate features strictly up to day t (no lookahead).
+    stickiness:
+        Self-transition bias applied to the fitted transition matrix.
 
     Returns
     -------
@@ -637,6 +701,8 @@ def run_hmm_regime(
         features=features,
         tickers=data.tickers,
         test_start_pos=test_start_pos,
+        lag_features=lag_features,
+        stickiness=stickiness,
     )
     result = rollout(env, start_index, policy)
     return result, hmm_result
@@ -748,6 +814,23 @@ def parse_args() -> argparse.Namespace:
         help="Random seed for HMM initialisation (default: 42).",
     )
     parser.add_argument(
+        "--lag-features",
+        action="store_true",
+        help="Use strictly past-day features (lag-1) for zero lookahead alignment.",
+    )
+    parser.add_argument(
+        "--hmm-stickiness",
+        type=float,
+        default=0.0,
+        help="Self-transition bias in [0,1). 0.0 = original fitted HMM. "
+             "Use 0.01 / 0.05 to mirror RL turnover-penalty lambda values.",
+    )
+    parser.add_argument(
+        "--soft-allocation",
+        action="store_true",
+        help="Use soft posterior-blended allocation instead of hard Viterbi decoding.",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         default=None,
@@ -773,7 +856,27 @@ def main() -> None:
         cutoffs_path=args.cutoffs,
         n_states=args.hmm_states,
         random_state=args.hmm_seed,
+        lag_features=args.lag_features,
+        stickiness=args.hmm_stickiness,
     )
+
+    # Optionally override with soft posterior allocation
+    if args.soft_allocation:
+        cutoffs = json.loads(args.cutoffs.read_text(encoding="utf-8"))
+        test_start_pos = int(data.dates.get_loc(pd.Timestamp(cutoffs["test"]["start"])))
+        equity_fractions_by_rank = np.asarray(_EQUITY_FRACTIONS[args.hmm_states], dtype=np.float64)
+        vol_rank = hmm_model.vol_rank
+        state_equity_weights = np.empty(args.hmm_states, dtype=np.float64)
+        for rank_i, state_i in enumerate(vol_rank):
+            state_equity_weights[state_i] = equity_fractions_by_rank[rank_i]
+
+        soft_env, soft_start = make_test_environment(data, args.cutoffs)
+        soft_policy = HMMPolicy(
+            hmm_model, features, data.tickers, test_start_pos,
+            lag_features=args.lag_features, stickiness=args.hmm_stickiness,
+        )
+        hmm_rollout = rollout(soft_env, soft_start,
+                              lambda obs, step: soft_policy.allocate_soft(obs, step, state_equity_weights))
 
     # Print human-readable summary
     print_summary(bh_result, hmm_rollout, hmm_model)

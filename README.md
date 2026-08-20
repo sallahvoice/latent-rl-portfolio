@@ -36,14 +36,16 @@ An end-to-end quantitative portfolio allocation system that learns continuous, l
 │   ├── rl_agent.py          # Stage 4: PPO training & validation Sharpe checkpoint selection
 │   ├── baselines.py         # Stage 5: Equal-weight Buy-and-Hold & Gaussian HMM regime-switching baselines
 │   ├── evaluate.py          # Stage 6: Test evaluation, performance metrics, and comparison figures
+│   ├── statistical_tests.py # Stage 7: Moving-block bootstrap CIs, PSR, and hypothesis testing
 │   ├── multiseed_check.py   # Multi-seed robustness check (seeds 17, 23, 41)
 │   ├── partc_train.py       # Risk-aware observation augmentation ablation (drawdown state)
 │   └── extended_eval.py     # 372-day extended window evaluation
 ├── tests/
-│   ├── test_data_pipeline.py # Unit tests for data alignment, feature sanity, and splits
-│   ├── test_encoder.py       # Unit tests for LSTM shapes, temporal lookback windows, and state scaling
-│   ├── test_env.py           # Unit tests for PortfolioEnv step/reset, turnover costs, and cash vertex
-│   └── test_rl_agent.py      # Unit tests for validation rollouts, degeneracy checks, and checkpoint picking
+│   ├── test_data_pipeline.py    # Unit tests for data alignment, feature sanity, and splits
+│   ├── test_encoder.py          # Unit tests for LSTM shapes, temporal lookback windows, and state scaling
+│   ├── test_env.py              # Unit tests for PortfolioEnv step/reset, turnover costs, and cash vertex
+│   ├── test_rl_agent.py         # Unit tests for validation rollouts, degeneracy checks, and checkpoint picking
+│   └── test_statistical_tests.py # Unit tests for bootstrap CIs and Probabilistic Sharpe Ratio
 ├── project_spec.md          # Original project build specification
 ├── requirements.txt         # Pinned Python package dependencies
 └── README.md                # Project documentation and reproduction guide
@@ -54,7 +56,7 @@ An end-to-end quantitative portfolio allocation system that learns continuous, l
 ## Setup
 
 ### Prerequisites
-- **Python:** 3.10 to 3.13 (tested on Python 3.13.11)
+- **Python:** 3.10 to 3.13 (tested on Python 3.13)
 - **OS:** Linux, macOS, or Windows
 
 ### Installation
@@ -116,6 +118,9 @@ python src/rl_agent.py --turnover-penalty 0.0 --output-dir data/processed --figu
 ```bash
 # Fit 2-state Gaussian HMM on train split and run Buy-and-Hold on test split
 python src/baselines.py --hmm-states 2 --output data/processed/baselines_results.json
+
+# (Optional) Run with strict lag-1 features (zero lookahead):
+python src/baselines.py --hmm-states 2 --lag-features
 ```
 
 ### 6. Full Test Evaluation & Comparison (Stage 6)
@@ -127,54 +132,57 @@ python src/evaluate.py \
 ```
 *Outputs: `data/processed/evaluation_results.json`, `data/processed/test_comparison_table.csv`, `reports/figures/equity_curves.png`, `reports/figures/latent_space_hmm.png`, `reports/figures/latent_space_vol.png`.*
 
-### 7. Multi-Seed & Extended Window Robustness (Optional)
+### 7. Statistical Uncertainty, Multi-Seed & Multi-Period Audits
 ```bash
+# Full Moving-Block Bootstrap, PSR, and multi-period hypothesis testing:
+python src/statistical_tests.py
+
 # Multi-seed variance audit across seeds 17, 23, 41:
 python src/multiseed_check.py
 
 # 372-day extended window evaluation (2016-08-17 → 2018-02-07):
 python src/extended_eval.py
 ```
+*Outputs: `data/processed/statistical_analysis.json`, `multiseed_results.json`, `extended_eval_results.json`, `reports/figures/equity_curves_extended.png`.*
 
 ---
 
 ## Key Results
 
 ### Final Performance Comparison Table
-*Held-out test set: 2017-05-15 → 2018-02-07 (186 trading days). 5 bps transaction costs applied.*
+*Held-out test set: 2017-05-15 → 2018-02-07 (186 trading days). 5 bps transaction costs applied. 95% CIs from Moving-Block Bootstrap (10k replications, 5-day block size).*
 
-| Strategy | Cumulative Return | Annualized Sharpe | Annualized Sortino | Max Drawdown | Mean Daily Turnover | Selected Checkpoint |
+| Strategy | Cumulative Return (95% CI) | Annualized Sharpe [95% CI] | Annualized Sortino | Max Drawdown [95% CI] | Mean Daily Turnover | Selected Checkpoint |
 |:---|:---:|:---:|:---:|:---:|:---:|:---:|
-| **HMM Regime (2-State)** | 20.0% | **2.460** *(deterministic)* | **3.514** | **4.3%** | **2.8%** | N/A |
-| **RL λ=0.05** *(seed 17 run)* | **24.2%** | **2.316** | **3.222** | **8.2%** | **8.6%** | **2,000 steps** |
-| **RL λ=0.01** *(ablation)* | 18.9% | 2.097 | 2.894 | 7.4% | 9.1% | 2,000 steps |
-| **Buy-and-Hold** | 18.4% | 1.859 | 2.495 | 8.5% | 1.1% | N/A |
-| **Vanilla PPO (λ=0)** | 10.9% | 1.190 | 1.623 | 7.8% | 16.9% | 6,000 steps |
+| **RL λ=0.05** *(seed 17 run)* | **24.2%** `[+3.9%, +49.9%]` | **2.316** `[0.426, 5.614]` | **3.222** | **8.2%** `[2.3%, 13.7%]` | **8.6%** | **2,000 steps** |
+| **HMM Regime (original)** | 20.0% `[+4.6%, +39.8%]` | 2.460 `[0.607, 5.177]` | 3.514 | 4.3% `[2.4%, 9.2%]` | 2.8% | N/A |
+| **RL λ=0.01** *(ablation)* | 18.9% `[+2.2%, +40.8%]` | 2.097 `[0.297, 5.467]` | 2.894 | 7.4% `[1.8%, 12.8%]` | 9.1% | 2,000 steps |
+| **Buy-and-Hold** | 18.4% `[-1.1%, +42.6%]` | 1.859 `[-0.029, 5.118]` | 2.495 | 8.5% `[2.6%, 15.0%]` | 1.1% | N/A |
+| **HMM Regime (lagged)** | 14.9% `[-3.2%, +39.4%]` | 1.675 `[-0.259, 5.146]` | 2.311 | 8.3% `[2.4%, 15.7%]` | 2.8% | N/A |
+| **Vanilla PPO (λ=0)** | 10.9% `[-4.9%, +30.1%]` | 1.190 `[-0.451, 3.890]` | 1.623 | 7.8% `[2.3%, 14.5%]` | 16.9% | 6,000 steps |
 
-> **Multi-Seed Distribution (λ=0.05 across seeds 17, 23, 41):** Test Sharpe spans **0.79 to 2.32** (mean ≈ 1.48, std ≈ 0.77). Seed 17 sits near the top of this distribution.
+> **Multi-Seed Distribution (RL λ=0.05 across seeds 17, 23, 41):** Test Sharpe spans **0.79 to 2.32** (mean = **1.483**, std = **0.774**). Seed 17 sits at the upper tail of this distribution.
 
-### Honest Headline Findings
-1. **RL and HMM are statistically indistinguishable on Sharpe:** On the single 186-day test window, the top RL policy (Sharpe 2.316) and the 2-state Gaussian HMM (Sharpe 2.460) differ by only 0.144 Sharpe units, which is well within standard sampling error.
-2. **HMM is substantially more capital-efficient:** The HMM baseline achieves roughly half the maximum drawdown of the RL agents (4.3% vs 8.2%) by actively de-risking into cash during elevated volatility regimes, maintaining a highly defensive risk profile.
-3. **RL results are highly seed-sensitive:** Training PPO across multiple random seeds reveals substantial outcome variance (test Sharpe std = 0.77), whereas HMM inference is deterministic and stable given train-fitted parameters.
-4. **Turnover regularization is essential for RL generalization:** Adding a turnover penalty ($\lambda = 0.05$) reduces validation-to-test performance collapse from −51.8% in vanilla PPO to −15.7%, curbing excessive portfolio churn.
+### Headline Findings
+1. **Sharpe Differences are Small Relative to Sampling Uncertainty:** On the 186-day test window, the 95% bootstrap confidence interval for the Sharpe difference between RL (seed 17) and HMM spans **[-0.922, +1.134]** ($p = 0.7822$). Individual 95% CIs span ~4 to 5 Sharpe units.
+2. **RL is Highly Seed-Sensitive:** Training PPO across random seeds yields large variance (test Sharpe std = 0.774), whereas HMM regime inference is deterministic given fixed training parameters.
+3. **HMM Drawdown Dynamics Depend on Timing:** Under same-day feature observation, HMM de-risks on crash days (4.3% MaxDD); under strict lag-1 execution without lookahead, HMM experiences an 8.3% MaxDD matching RL (8.2%) and Buy-and-Hold (8.5%).
+4. **Turnover Regularization Improves Generalization:** A turnover penalty ($\lambda = 0.05$) reduces validation-to-test performance degradation from −51.8% in vanilla PPO to −15.7% and halves daily turnover.
 
-For the complete analysis, diagnostic plots, latent space geometry, and extended window evaluations, read the **[Full Report](reports/report.md)**.
+For full research discussions, multi-period evaluations, and bootstrap distributions, see the **[Research Report](reports/report.md)**.
 
 ---
 
 ## Limitations
 
-- **Single Time-Series Split:** Evaluation relies on a single 186-day chronological test window in a historically low-volatility bull market. Walk-forward cross-validation is needed to establish regime-invariant robustness.
-- **Seed Variance in RL:** High sensitivity across training seeds highlights that single-seed RL results cannot be treated as deterministic benchmarks.
-- **No Significance Testing:** A single 186-step sample lacks statistical power for block-bootstrap hypothesis testing between top models.
-- **Simplified Execution Model:** A flat 5 bps cost model does not incorporate dynamic bid-ask spreads, liquidity constraints, or short-borrowing fees.
-
-See [Section 5 in `reports/report.md`](reports/report.md#5-limitations) for full discussion.
+- **Short Test Period (186 Days):** A single 186-day chronological window in a low-volatility bull market generates high sampling uncertainty.
+- **RL Seed Variance:** Outcomes vary widely by initialization seed (Sharpe 0.79–2.32); single runs must not be presented as general algorithm benchmarks.
+- **Limited Universe & Macro Regimes:** Covers 8 equity tickers over 2013–2018; performance during prolonged bear regimes (e.g. 2008, 2020) is unmeasured.
+- **Execution Simplifications:** Flat 5 bps transaction costs do not model variable bid-ask spreads, slippage, or short borrow fees.
+- **No Claim of Universal RL Superiority:** The empirical evidence does not support claiming that RL decisively outperforms classical regime-switching or Buy-and-Hold strategies.
 
 ---
 
 ## License
 
 This project is open source and available under the [MIT License](https://opensource.org/licenses/MIT).
-

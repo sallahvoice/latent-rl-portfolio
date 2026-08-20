@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol
+
+os.environ["CUDA_VISIBLE_DEVICES"] = ""  # Force CPU; prevents GPU architecture mismatches
 
 import numpy as np
 import pandas as pd
@@ -65,6 +68,16 @@ class ValidationRollout:
         return float(np.mean(self.turnovers))
 
 
+@dataclass
+class CheckpointRecord:
+    """Stores validation performance and return trajectory for a single evaluation checkpoint."""
+
+    step: int
+    path: str
+    val_sharpe: float
+    val_returns: np.ndarray
+
+
 class PolicyLike(Protocol):
     """The subset of the stable-baselines policy interface needed for evaluation."""
 
@@ -80,6 +93,22 @@ class CashPolicy:
 
     def predict(self, observation: np.ndarray, deterministic: bool = True) -> tuple[np.ndarray, None]:
         return self.action.copy(), None
+
+
+class EnsemblePolicy:
+    """Wraps N trained PPO policies and averages their action distributions at inference time."""
+
+    def __init__(self, policies: list[Any]) -> None:
+        if not policies:
+            raise ValueError("EnsemblePolicy requires at least one policy.")
+        self.policies = policies
+
+    def predict(self, observation: np.ndarray, deterministic: bool = True) -> tuple[np.ndarray, None]:
+        actions = []
+        for policy in self.policies:
+            action, _ = policy.predict(observation, deterministic=deterministic)
+            actions.append(action)
+        return np.mean(actions, axis=0), None
 
 
 def set_seed(seed: int) -> None:
@@ -109,12 +138,7 @@ def split_bounds(index: pd.DatetimeIndex, cutoffs_path: Path) -> dict[str, tuple
 
 
 def make_full_validation_environment(data: EnvironmentData, validation_bounds: tuple[int, int]) -> PortfolioEnv:
-    """Create one deterministic rollout that earns every validation-day return.
-
-    The initial observation is the final train latent state; its first action
-    earns the first validation return.  This uses only information available
-    before that validation day and includes no test rows.
-    """
+    """Create one deterministic rollout that earns every validation-day return."""
     validation_start, validation_end = validation_bounds
     if validation_start == 0:
         raise ValueError("Validation rollout requires one preceding observation date.")
@@ -136,8 +160,6 @@ def annualized_sharpe(daily_returns: np.ndarray) -> float:
         raise ValueError("Sharpe requires at least two finite daily returns.")
     standard_deviation = float(values.std(ddof=1))
     if standard_deviation < 1e-12:
-        # All-cash has exactly zero return/variance.  Reporting zero keeps the
-        # comparison explicit rather than silently presenting an infinite/NaN metric.
         return 0.0
     return float(np.sqrt(TRADING_DAYS_PER_YEAR) * values.mean() / standard_deviation)
 
@@ -154,8 +176,6 @@ def rollout_policy(policy: PolicyLike, environment: PortfolioEnv, start_index: i
         action, _ = policy.predict(observation, deterministic=True)
         observation, reward, terminated, truncated, info = environment.step(action)
         dates.append(info["date"])
-        # Record actual net_return (not the shaped reward) so validation Sharpe
-        # reflects true capital performance regardless of turnover_penalty_lambda.
         rewards.append(float(info["net_return"]))
         turnovers.append(float(info["turnover"]))
         weights.append(np.asarray(info["target_weights"], dtype=np.float64))
@@ -222,6 +242,7 @@ class ValidationMetricsCallback(BaseCallback):
         self.checkpoint_directory = checkpoint_directory
         self.checkpoint_prefix = checkpoint_prefix
         self.records: list[dict[str, float | int | str]] = []
+        self.checkpoint_records: list[CheckpointRecord] = []
 
     def _checkpoint_path(self, timesteps: int) -> Path:
         """Return the extension-free SB3 path for one evaluated policy."""
@@ -253,6 +274,14 @@ class ValidationMetricsCallback(BaseCallback):
                 "mean_validation_turnover": validation.mean_turnover,
             }
         )
+        self.checkpoint_records.append(
+            CheckpointRecord(
+                step=timesteps,
+                path=str(saved_checkpoint_path),
+                val_sharpe=validation.sharpe_ratio,
+                val_returns=validation.rewards.copy(),
+            )
+        )
         print(
             f"timesteps={timesteps} mean_episode_reward={mean_episode_reward:.6f} "
             f"validation_sharpe={validation.sharpe_ratio:.4f} mean_turnover={validation.mean_turnover:.6f} "
@@ -260,13 +289,69 @@ class ValidationMetricsCallback(BaseCallback):
         )
 
 
-def select_best_checkpoint(training_log: pd.DataFrame) -> pd.Series:
-    """Select the earliest checkpoint attaining the maximum finite validation Sharpe.
+def select_best_checkpoint_argmax(records: list[CheckpointRecord]) -> CheckpointRecord:
+    """Original behavior — kept for reproducibility / --selection-mode argmax."""
+    finite_records = [r for r in records if np.isfinite(r.val_sharpe)]
+    if not finite_records:
+        raise ValueError("No finite validation Sharpe records to select from.")
+    return min(finite_records, key=lambda r: (-r.val_sharpe, r.step))
 
-    Selecting from the persisted evaluation records ensures the saved final
-    policy is the policy that was actually measured, rather than a later PPO
-    update whose validation performance may have deteriorated.
-    """
+
+def select_best_checkpoint_smoothed(
+    records: list[CheckpointRecord],
+    window: int = 3,
+) -> CheckpointRecord:
+    """Select by trailing moving-average of validation Sharpe across the last `window` points."""
+    finite_records = [r for r in records if np.isfinite(r.val_sharpe)]
+    if not finite_records:
+        raise ValueError("No finite validation Sharpe records to select from.")
+    if len(finite_records) < window:
+        return select_best_checkpoint_argmax(finite_records)
+
+    smoothed = []
+    for i in range(len(finite_records)):
+        lo = max(0, i - window + 1)
+        avg_sharpe = float(np.mean([r.val_sharpe for r in finite_records[lo : i + 1]]))
+        smoothed.append((avg_sharpe, -finite_records[i].step, finite_records[i]))
+
+    return max(smoothed, key=lambda x: (x[0], x[1]))[2]
+
+
+def select_best_checkpoint_bootstrap_robust(
+    records: list[CheckpointRecord],
+    n_boot: int = 2000,
+    block_size: int = 5,
+    seed: int = 0,
+) -> CheckpointRecord:
+    """Select checkpoint with highest lower bound of 95% moving-block bootstrap validation Sharpe."""
+    from statistical_tests import moving_block_bootstrap_sharpe
+
+    finite_records = [r for r in records if np.isfinite(r.val_sharpe)]
+    if not finite_records:
+        raise ValueError("No finite validation Sharpe records to select from.")
+
+    scored = []
+    for r in finite_records:
+        boot_dist = moving_block_bootstrap_sharpe(
+            r.val_returns, n_boot=n_boot, block_size=block_size, seed=seed
+        )
+        lower_ci = float(np.percentile(boot_dist, 2.5))
+        scored.append((lower_ci, -r.step, r))
+
+    return max(scored, key=lambda x: (x[0], x[1]))[2]
+
+
+SELECTION_STRATEGIES = {
+    "argmax": select_best_checkpoint_argmax,
+    "smoothed": select_best_checkpoint_smoothed,
+    "bootstrap_robust": select_best_checkpoint_bootstrap_robust,
+}
+
+
+def select_best_checkpoint(training_log: pd.DataFrame | list[CheckpointRecord]) -> pd.Series | CheckpointRecord:
+    """Legacy helper for dataframe inputs; supports list[CheckpointRecord] via argmax."""
+    if isinstance(training_log, list):
+        return select_best_checkpoint_argmax(training_log)
     required_columns = {"timesteps", "checkpoint_path", "validation_sharpe"}
     if training_log.empty or not required_columns.issubset(training_log.columns):
         raise ValueError("Training log is empty or missing checkpoint-selection columns.")
@@ -323,23 +408,18 @@ def train_policy(
     figures_directory: Path,
     config: PPOConfig,
     turnover_penalty_lambda: float = 0.0,
+    selection_mode: str = "argmax",
 ) -> dict[str, Any]:
-    """Train PPO, promote its best validation checkpoint, and audit that policy.
-
-    Parameters
-    ----------
-    turnover_penalty_lambda:
-        Per-unit turnover penalty added to the RL reward signal:
-        ``reward = net_return - lambda * turnover``.  Portfolio capital always
-        tracks true ``net_return``; only the reward seen by PPO is affected.
-        Default 0.0 reproduces the original Stage 4 behaviour.
-    """
+    """Train PPO, promote its best validation checkpoint, and audit that policy."""
     if config.total_timesteps < config.evaluation_frequency:
         raise ValueError("total_timesteps must be at least evaluation_frequency for a non-empty training log.")
     if config.n_steps < config.batch_size or config.n_steps % config.batch_size:
         raise ValueError("n_steps must be divisible by batch_size and no smaller than it.")
     if turnover_penalty_lambda < 0:
         raise ValueError("turnover_penalty_lambda must be non-negative.")
+    if selection_mode not in SELECTION_STRATEGIES:
+        raise ValueError(f"Unknown selection_mode {selection_mode!r}; choose from {list(SELECTION_STRATEGIES.keys())}")
+
     set_seed(config.seed)
     data = load_environment_data(features_path, latent_path, cutoffs_path)
     bounds = split_bounds(data.dates, cutoffs_path)
@@ -369,38 +449,36 @@ def train_policy(
         ent_coef=config.entropy_coefficient,
         seed=config.seed,
         verbose=0,
+        device="cpu",
     )
     model.learn(total_timesteps=config.total_timesteps, callback=callback, progress_bar=False)
     if not callback.records or callback.records[-1]["timesteps"] != model.num_timesteps:
-        # PPO collects complete ``n_steps`` rollouts, so a requested total that
-        # is not divisible by n_steps can finish slightly above the target.
-        # Persist a final evaluation for the exact saved-policy timestep.
         callback.record_evaluation(int(model.num_timesteps))
     if not callback.records:
         raise RuntimeError("PPO training completed without producing an evaluation record.")
+
     training_log = pd.DataFrame(callback.records)
-    selected_record = select_best_checkpoint(training_log)
-    selected_checkpoint_path = Path(str(selected_record["checkpoint_path"]))
+    select_fn = SELECTION_STRATEGIES[selection_mode]
+    selected_ckpt_rec = select_fn(callback.checkpoint_records)
+    selected_checkpoint_path = Path(selected_ckpt_rec.path)
     if not selected_checkpoint_path.is_file():
         raise RuntimeError(f"Selected checkpoint is missing: {selected_checkpoint_path}")
-    selected_timestep = int(selected_record["timesteps"])
-    selected_validation_sharpe = float(selected_record["validation_sharpe"])
+    selected_timestep = selected_ckpt_rec.step
+    selected_validation_sharpe = float(selected_ckpt_rec.val_sharpe)
+
     training_log["is_selected_checkpoint"] = training_log["checkpoint_path"] == str(selected_checkpoint_path)
     log_path = output_directory / "ppo_training_log.csv"
     training_log.to_csv(log_path, index=False)
     plot_training_metrics(training_log, figures_directory)
 
-    selected_model = PPO.load(str(selected_checkpoint_path))
+    selected_model = PPO.load(str(selected_checkpoint_path), device="cpu")
     model_path = output_directory / "ppo_frozen_latent_policy"
     selected_model.save(str(model_path))
     selection_reason = (
-        "Selected the earliest checkpoint with the highest finite validation Sharpe "
-        f"({selected_validation_sharpe:.4f}) across {len(training_log)} evaluations."
+        f"Selected checkpoint using strategy '{selection_mode}' at timestep {selected_timestep} "
+        f"(validation Sharpe={selected_validation_sharpe:.4f}) across {len(training_log)} evaluations."
     )
-    print(
-        "Selected PPO checkpoint: "
-        f"timestep={selected_timestep}, checkpoint={selected_checkpoint_path}, reason={selection_reason}"
-    )
+    print(f"Selected PPO checkpoint: timestep={selected_timestep}, checkpoint={selected_checkpoint_path}, reason={selection_reason}")
 
     selected_policy = rollout_policy(selected_model, validation_environment, validation_start)
     cash_policy = rollout_policy(CashPolicy(validation_environment.asset_count), validation_environment, validation_start)
@@ -414,6 +492,7 @@ def train_policy(
             "selected_checkpoint_timestep": selected_timestep,
             "selected_checkpoint_path": str(selected_checkpoint_path),
             "selected_validation_sharpe": selected_validation_sharpe,
+            "selection_mode": selection_mode,
             "sharpe_excess_vs_all_cash": selected_policy.sharpe_ratio - cash_policy.sharpe_ratio,
             "checkpoint_selection_reason": selection_reason,
             "frozen_encoder_source": str(latent_path),
@@ -432,6 +511,7 @@ def train_policy(
         "evaluation_count": len(training_log),
         "selected_checkpoint_path": str(selected_checkpoint_path),
         "selected_checkpoint_timestep": selected_timestep,
+        "selection_mode": selection_mode,
     }
 
 
@@ -449,6 +529,10 @@ def parse_args() -> argparse.Namespace:
         "--turnover-penalty", type=float, default=0.0,
         help="Turnover penalty lambda: reward = net_return - lambda * turnover. Default 0.0.",
     )
+    parser.add_argument(
+        "--selection-mode", choices=["argmax", "smoothed", "bootstrap_robust"], default="argmax",
+        help="Checkpoint selection strategy. 'argmax' reproduces current behavior.",
+    )
     return parser.parse_args()
 
 
@@ -462,12 +546,14 @@ def main() -> None:
     result = train_policy(
         args.features, args.latents, args.cutoffs, args.output_dir, args.figures_dir,
         config, turnover_penalty_lambda=args.turnover_penalty,
+        selection_mode=args.selection_mode,
     )
     diagnostics = result["diagnostics"]
     print(
         "PPO summary: "
         f"evaluations={result['evaluation_count']}, "
         f"selected_timestep={result['selected_checkpoint_timestep']}, "
+        f"selection_mode={result['selection_mode']}, "
         f"validation_sharpe={diagnostics['validation_sharpe']:.4f}, "
         f"all_cash_sharpe={diagnostics['all_cash_sharpe']:.4f}, "
         f"assessment={diagnostics['assessment']}"

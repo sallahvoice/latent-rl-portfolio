@@ -455,8 +455,31 @@ def build_artifacts(
     standard_inputs = input_scaler.transform(numeric_features)
     standard_targets = target_scaler.transform(target_values)
 
+    print("DEBUG CUDA available:", torch.cuda.is_available(), flush=True)
+    print("DEBUG CUDA count:", torch.cuda.device_count(), flush=True)
+    print("DEBUG CUDA version:", torch.version.cuda, flush=True)
+
+    if torch.cuda.is_available():
+        print("DEBUG GPU:", torch.cuda.get_device_name(0), flush=True)
+        test_tensor = torch.tensor([1.0], device="cuda")
+        print("DEBUG tensor:", test_tensor, flush=True)
+
     device = torch.device(device_name)
-    model = MarketStateModel(len(schema.input_columns), len(schema.target_columns), config).to(device)
+
+    print("DEBUG device:", device, flush=True)
+    print("DEBUG creating model...", flush=True)
+
+    model = MarketStateModel(
+        len(schema.input_columns),
+        len(schema.target_columns),
+        config
+    )
+
+    print("DEBUG model created on CPU", flush=True)
+
+    model = model.to(device)
+
+    print("DEBUG model moved to:", next(model.parameters()).device, flush=True)
     train_loader = make_prediction_loader(standard_inputs, standard_targets, anchors["train"], config)
     validation_loader = make_prediction_loader(standard_inputs, standard_targets, anchors["validation"], config)
     history, best_epoch = train_model(model, train_loader, validation_loader, config, device)

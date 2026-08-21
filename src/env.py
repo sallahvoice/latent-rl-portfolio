@@ -64,6 +64,20 @@ class PortfolioEnvConfig:
 
     Capital accounting is never affected by this flag.
     """
+    drawdown_penalty_alpha: float = 0.0
+    """Risk-aware reward penalty per unit of current portfolio drawdown.
+
+    The RL reward at each step becomes:
+
+        reward = net_return - λ * turnover - α * drawdown
+
+    where ``drawdown`` is the peak-to-current fractional decline of the
+    portfolio equity curve measured *after* the step's return is realised
+    (i.e. from the running peak through the current date only — strictly
+    causal, no future information).  Portfolio value accounting always uses
+    ``net_return`` alone so α affects only the *reward signal*, never actual
+    wealth.  Set α=0 (default) to recover the original behaviour exactly.
+    """
     reward_mode: str = "return"
     """Reward signal seen by the agent.
 
@@ -189,6 +203,8 @@ class PortfolioEnv(gym.Env[np.ndarray, np.ndarray]):
             raise ValueError("transaction_cost_rate must be between 0 and 1% per unit turnover.")
         if config.turnover_penalty_lambda < 0:
             raise ValueError("turnover_penalty_lambda must be non-negative.")
+        if config.drawdown_penalty_alpha < 0:
+            raise ValueError("drawdown_penalty_alpha must be non-negative.")
         if config.reward_mode not in ("return", "dsr"):
             raise ValueError("reward_mode must be 'return' or 'dsr'.")
         if config.dsr_eta <= 0 or config.dsr_eta > 1:
@@ -256,6 +272,16 @@ class PortfolioEnv(gym.Env[np.ndarray, np.ndarray]):
         self._dsr_B = B_prev + eta * delta_B
         return float(reward)
 
+    def _current_drawdown(self) -> float:
+        """Peak-to-current fractional equity decline from information through now.
+
+        Uses only the portfolio value realised through the current date and
+        the running peak accumulated to that same date — strictly causal.
+        """
+        if self._portfolio_peak <= 0.0:
+            raise FloatingPointError("Portfolio peak fell to zero; drawdown is undefined.")
+        return float(max(0.0, (self._portfolio_peak - self.portfolio_value) / self._portfolio_peak))
+
     def _observation(self) -> np.ndarray:
         if self.current_index is None:
             raise RuntimeError("Call reset() before requesting an observation.")
@@ -263,7 +289,7 @@ class PortfolioEnv(gym.Env[np.ndarray, np.ndarray]):
         if not self.config.risk_aware_obs:
             return base
         # Compute current drawdown from episode peak: in [0, 1].
-        drawdown = float(max(0.0, (self._portfolio_peak - self.portfolio_value) / self._portfolio_peak))
+        drawdown = self._current_drawdown()
         return np.append(base, np.float32(drawdown))
 
     def reset(
@@ -327,13 +353,21 @@ class PortfolioEnv(gym.Env[np.ndarray, np.ndarray]):
         self.current_index = return_index
         self.steps_elapsed += 1
         terminated = self.steps_elapsed == self.config.episode_length
-        # RL reward = net_return (or DSR) minus optional turnover-penalty term.
-        # lambda=0 (default) and reward_mode='return' reproduce the original.
+        # Drawdown measured after this step's return is realised: uses only the
+        # equity curve through the current date (strictly causal).
+        current_drawdown = self._current_drawdown()
+        # RL reward = net_return (or DSR) minus optional turnover-penalty and
+        # drawdown-penalty terms.  lambda=0, alpha=0 (defaults) and
+        # reward_mode='return' reproduce the original.
         if self.config.reward_mode == "dsr":
             base_reward = self._dsr_reward(net_return)
         else:
             base_reward = net_return
-        rl_reward = base_reward - self.config.turnover_penalty_lambda * turnover
+        rl_reward = (
+            base_reward
+            - self.config.turnover_penalty_lambda * turnover
+            - self.config.drawdown_penalty_alpha * current_drawdown
+        )
         info: dict[str, Any] = {
             "date": self._date_at(return_index),
             "gross_return": gross_return,
@@ -342,6 +376,8 @@ class PortfolioEnv(gym.Env[np.ndarray, np.ndarray]):
             "turnover": turnover,
             "transaction_cost": transaction_cost,
             "turnover_penalty": self.config.turnover_penalty_lambda * turnover,
+            "drawdown": current_drawdown,
+            "drawdown_penalty": self.config.drawdown_penalty_alpha * current_drawdown,
             "target_weights": target_weights.copy(),
             "portfolio_value": self.portfolio_value,
         }

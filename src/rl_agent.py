@@ -408,6 +408,7 @@ def train_policy(
     selection_mode: str = "argmax",
     reward_mode: str = "return",
     device: str = "cpu",
+    drawdown_penalty_alpha: float = 0.0,
 ) -> dict[str, Any]:
     """Train PPO, promote its best validation checkpoint, and audit that policy.
 
@@ -422,6 +423,8 @@ def train_policy(
         raise ValueError("n_steps must be divisible by batch_size and no smaller than it.")
     if turnover_penalty_lambda < 0:
         raise ValueError("turnover_penalty_lambda must be non-negative.")
+    if drawdown_penalty_alpha < 0:
+        raise ValueError("drawdown_penalty_alpha must be non-negative.")
     if selection_mode not in SELECTION_STRATEGIES:
         raise ValueError(f"Unknown selection_mode {selection_mode!r}; choose from {list(SELECTION_STRATEGIES.keys())}")
 
@@ -434,6 +437,7 @@ def train_policy(
         episode_length=250,
         turnover_penalty_lambda=turnover_penalty_lambda,
         reward_mode=reward_mode,
+        drawdown_penalty_alpha=drawdown_penalty_alpha,
     )
     training_environment = Monitor(make_environment(data, env_config))
     training_environment.reset(seed=config.seed)
@@ -506,6 +510,7 @@ def train_policy(
             "checkpoint_selection_reason": selection_reason,
             "frozen_encoder_source": str(latent_path),
             "turnover_penalty_lambda": turnover_penalty_lambda,
+            "drawdown_penalty_alpha": drawdown_penalty_alpha,
             "ppo_config": asdict(config),
         }
     )
@@ -539,6 +544,13 @@ def parse_args() -> argparse.Namespace:
         help="Turnover penalty lambda: reward = net_return - lambda * turnover. Default 0.0.",
     )
     parser.add_argument(
+        "--drawdown-alpha", type=float, default=0.0,
+        help=(
+            "Drawdown penalty alpha: reward = net_return - lambda*turnover "
+            "- alpha*drawdown (causal, from the running equity peak). Default 0.0."
+        ),
+    )
+    parser.add_argument(
         "--selection-mode", choices=["argmax", "smoothed", "bootstrap_robust"], default="argmax",
         help="Checkpoint selection strategy. 'argmax' reproduces current behavior.",
     )
@@ -564,7 +576,7 @@ def main() -> None:
         args.features, args.latents, args.cutoffs, args.output_dir, args.figures_dir,
         config, turnover_penalty_lambda=args.turnover_penalty,
         selection_mode=args.selection_mode, reward_mode=args.reward_mode,
-        device=args.device,
+        device=args.device, drawdown_penalty_alpha=args.drawdown_alpha,
     )
     diagnostics = result["diagnostics"]
     print(
